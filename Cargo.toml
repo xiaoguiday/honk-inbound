@@ -9,7 +9,7 @@ members = [
     "crates/honk-core",
     "crates/honk-tool",
 ]
-exclude = ["crates/honk-ebpf", "fuzz"]
+exclude = ["crates/honk-ebpf", "fuzz", "vendor"]
 
 [workspace.package]
 version = "0.2.2"
@@ -192,8 +192,11 @@ boring-sys = { git = "https://github.com/Glassyiris/boring-sys", rev = "3beb573b
 # honk fork (branch `honk-0.11` = upstream 0.11.x + patches, auto-merged): bound receive fragmentation, expose delivery and flow-control state,
 # allow runtime flow-control window tuning, auto-tune the connection receive window, report per-packet events to congestion controllers,
 # let a controller pace by rate, and provide BBRv3 (Glassyiris/quinn#12).
-quinn = { git = "https://github.com/Glassyiris/quinn", rev = "11f1de84c28305a3c98ace6d681c35219a8d1e6c" }
-quinn-proto = { git = "https://github.com/Glassyiris/quinn", rev = "11f1de84c28305a3c98ace6d681c35219a8d1e6c" }
+# Vendored so the handshake fix (buffer 1-RTT packets that arrive during the
+# handshake, needed by MASQUE/H3 over reordering paths) ships with this repo.
+quinn = { path = "vendor/quinn" }
+quinn-proto = { path = "vendor/quinn-proto" }
+quinn-udp = { path = "vendor/quinn-udp" }
 # h3 0.0.8 vendor: its `Protocol` enum only knows `webtransport` and
 # `connect-udp`, but WARP's HTTP/3 MASQUE endpoint answers 400 unless the
 # extended CONNECT uses the private `:protocol = cf-connect-ip`. The crate's
