@@ -106,6 +106,7 @@ where
         io,
         inner,
         gso,
+        first_flight: crate::quic::FirstFlightDuplicator::new(),
         _owner: owner,
     });
     Endpoint::new_with_abstract_socket(
@@ -212,6 +213,7 @@ struct NoGsoUdpSocket<T> {
     io: tokio::net::UdpSocket,
     inner: quinn::udp::UdpSocketState,
     gso: bool,
+    first_flight: crate::quic::FirstFlightDuplicator,
     _owner: T,
 }
 
@@ -225,15 +227,28 @@ impl<T> std::fmt::Debug for NoGsoUdpSocket<T> {
     }
 }
 
+impl<T> NoGsoUdpSocket<T> {
+    fn send_once(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        self.io.try_io(tokio::io::Interest::WRITABLE, || {
+            self.inner.send((&self.io).into(), transmit)
+        })
+    }
+}
+
 impl<T: Send + Sync + 'static> quinn::AsyncUdpSocket for NoGsoUdpSocket<T> {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
         Box::pin(NoGsoUdpPoller { socket: self })
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        self.io.try_io(tokio::io::Interest::WRITABLE, || {
-            self.inner.send((&self.io).into(), transmit)
-        })
+        self.send_once(transmit)?;
+        if self.first_flight.duplicate_this() {
+            // Best effort: the peer needs one complete ClientHello and drops
+            // duplicate packet numbers, so a failed duplicate must not fail
+            // the transmit. See `quic::first_flight` for why this exists.
+            let _ = self.send_once(transmit);
+        }
+        Ok(())
     }
 
     fn poll_recv(
@@ -317,6 +332,7 @@ mod tests {
             io,
             inner,
             gso: false,
+            first_flight: crate::quic::FirstFlightDuplicator::new(),
             _owner: SocketOwner {
                 local_addr,
                 _permit: capacity.clone().acquire_owned().await.unwrap(),

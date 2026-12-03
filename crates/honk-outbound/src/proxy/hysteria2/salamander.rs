@@ -173,6 +173,7 @@ pub(super) struct Hy2UdpSocket {
     obfs: Option<Arc<[u8]>>,
     obfs_send: Option<Mutex<Vec<u8>>>,
     hop: Mutex<Option<HopState>>,
+    first_flight: crate::quic::FirstFlightDuplicator,
 }
 
 impl Hy2UdpSocket {
@@ -196,6 +197,19 @@ impl Hy2UdpSocket {
             obfs,
             obfs_send,
             hop: Mutex::new(hop.map(|(ports, interval)| HopState::new(ports, interval))),
+            first_flight: crate::quic::FirstFlightDuplicator::new(),
+        }
+    }
+
+    /// Seal (when obfuscated) and write a single datagram.
+    fn send_datagram(&self, contents: &[u8], destination: SocketAddr) -> io::Result<()> {
+        match (&self.obfs, &self.obfs_send) {
+            (Some(password), Some(send_buffer)) => {
+                let mut packet = send_buffer.lock();
+                salamander_seal_into(password, contents, &mut packet);
+                self.socket.try_send_to(&packet, destination)
+            }
+            _ => self.socket.try_send_to(contents, destination),
         }
     }
 }
@@ -290,15 +304,12 @@ impl AsyncUdpSocket for Hy2UdpSocket {
             ),
             None => transmit.destination,
         };
-        match (&self.obfs, &self.obfs_send) {
-            (Some(password), Some(send_buffer)) => {
-                let mut packet = send_buffer.lock();
-                salamander_seal_into(password, transmit.contents, &mut packet);
-                self.socket.try_send_to(&packet, destination)?;
-            }
-            _ => {
-                self.socket.try_send_to(transmit.contents, destination)?;
-            }
+        self.send_datagram(transmit.contents, destination)?;
+        if self.first_flight.duplicate_this() {
+            // Re-sealing a duplicate is fine (salamander salts are per
+            // datagram) and the peer only needs one complete ClientHello; see
+            // `quic::first_flight` for why the opening flight is repeated.
+            let _ = self.send_datagram(transmit.contents, destination);
         }
         Ok(())
     }

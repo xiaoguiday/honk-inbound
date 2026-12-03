@@ -560,6 +560,7 @@ fn build_client_config(node: &Node, fronted: bool) -> anyhow::Result<ClientConfi
     transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_SIZE));
     transport.max_concurrent_uni_streams(VarInt::from_u32(3));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    transport.initial_rtt(crate::quic::INITIAL_ROUND_TRIP);
     if fronted {
         // A detour carries whole UDP datagrams inside the front node's stream
         // transport (TCP segments the stream, so 1452-byte datagrams arrive

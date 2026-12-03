@@ -21,6 +21,7 @@ use crate::transport_quality::TransportQuality;
 pub mod boring;
 mod client;
 mod endpoint;
+mod first_flight;
 mod flow_control;
 mod metrics;
 mod path_health;
@@ -34,6 +35,7 @@ pub use endpoint::{
     client_endpoint, client_endpoint_with_mtu, client_endpoint_with_owner_and_tasks,
     marked_udp_socket,
 };
+pub(crate) use first_flight::FirstFlightDuplicator;
 pub use metrics::{
     QuicConnectionMonitor, QuicStatsSnapshot, monitor_quic_connection, quic_stats_snapshot,
     record_quic_path_stall, record_quic_send_timeout,
@@ -93,6 +95,17 @@ const DEFAULT_BBR: BbrVariant = BbrVariant::V3;
 /// discovery through the abstract socket a detour provides, so fronted
 /// configs also pin this value as `initial_mtu`.
 pub(crate) const FRONTED_UDP_PAYLOAD_SIZE: u16 = 1452;
+
+/// Seeded RTT for a fresh QUIC connection, replacing quinn's 333 ms default.
+///
+/// The opening flight of a handshake is what a burst-dropping last mile eats
+/// (see the `first_flight` adapter), and quinn only re-sends it on PTO, which is
+/// derived from this seed. At 333 ms the first retransmission lands at ~1 s and
+/// the second at ~3 s — the exact stall observed on a QMI dial-up line, where a
+/// 3 s dial budget had already expired before the server ever answered. 100 ms
+/// matches quic-go's `DefaultInitialRTT`, so a client-side PTO here is no more
+/// aggressive than the reference hysteria/quic-go clients on the same paths.
+pub(crate) const INITIAL_ROUND_TRIP: Duration = Duration::from_millis(100);
 
 /// `HONK_QUIC_BBR=v1|v3`, read once; any other value warns and keeps the default.
 static BBR_VARIANT: LazyLock<BbrVariant> = LazyLock::new(|| match std::env::var("HONK_QUIC_BBR") {
@@ -422,7 +435,8 @@ pub async fn client_config(
                 .congestion
                 .unwrap_or_else(|| congestion_factory(None)),
         )
-        .max_concurrent_uni_streams(VarInt::from_u32(4096));
+        .max_concurrent_uni_streams(VarInt::from_u32(4096))
+        .initial_rtt(INITIAL_ROUND_TRIP);
     if let Some(w) = options.stream_receive_window {
         transport.stream_receive_window(VarInt::from_u64(w)?);
     }

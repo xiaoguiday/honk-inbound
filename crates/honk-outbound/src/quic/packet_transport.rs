@@ -94,6 +94,7 @@ struct TransportQuinnSocket {
     send_error: SharedTransportError,
     recv_error: SharedTransportError,
     recv_waker: SharedRecvWaker,
+    first_flight: crate::quic::FirstFlightDuplicator,
     tasks: std::sync::OnceLock<[crate::runtime::SharedTask; 2]>,
     metrics_enabled: bool,
 }
@@ -343,6 +344,7 @@ impl TransportQuinnSocket {
             send_error,
             recv_error,
             recv_waker,
+            first_flight: crate::quic::FirstFlightDuplicator::new(),
             tasks: std::sync::OnceLock::new(),
             metrics_enabled,
         });
@@ -367,6 +369,25 @@ impl TransportQuinnSocket {
             .set([sender, receiver])
             .expect("workers start once");
         Ok(())
+    }
+
+    fn enqueue(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        match self.outbound.try_reserve() {
+            Ok(permit) => {
+                permit.send(QueuedTransportPacket {
+                    data: transmit.contents.to_vec(),
+                    enqueued_at: Instant::now(),
+                });
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                if self.metrics_enabled {
+                    record_transport_tx_would_block();
+                }
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(self.closed_send_error()),
+        }
     }
 
     fn send_error(&self) -> Option<io::Error> {
@@ -500,22 +521,16 @@ impl quinn::AsyncUdpSocket for TransportQuinnSocket {
             return Err(error);
         }
 
-        match self.outbound.try_reserve() {
-            Ok(permit) => {
-                permit.send(QueuedTransportPacket {
-                    data: transmit.contents.to_vec(),
-                    enqueued_at: Instant::now(),
-                });
-                Ok(())
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                if self.metrics_enabled {
-                    record_transport_tx_would_block();
-                }
-                Err(io::Error::from(io::ErrorKind::WouldBlock))
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(self.closed_send_error()),
+        self.enqueue(transmit)?;
+        if self.first_flight.duplicate_this() {
+            // A detour still ends in a plain UDP burst from the front node to
+            // the node, which loses the trailing datagram of the opening
+            // flight exactly like a direct dial does (see
+            // `quic::first_flight`). Queueing the same datagram twice costs
+            // one extra slot and the peer drops the duplicate packet number.
+            let _ = self.enqueue(transmit);
         }
+        Ok(())
     }
     fn poll_recv(
         &self,
