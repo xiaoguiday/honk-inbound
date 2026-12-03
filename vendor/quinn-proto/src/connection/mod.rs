@@ -167,6 +167,12 @@ pub struct Connection {
     /// The value that the server included in the Source Connection ID field of a Retry packet, if
     /// one was received
     retry_src_cid: Option<ConnectionId>,
+    /// Number of distinct Retry packets applied to this connection.
+    ///
+    /// A server that rejects our token answers every subsequent Initial with a fresh Retry, each
+    /// carrying a new source CID. Retrying is correct, but unbounded retrying only burns the
+    /// connect deadline, so the count is capped.
+    retry_count: u8,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
     /// Whether the spin bit is in use for this connection
@@ -315,6 +321,7 @@ impl Connection {
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
             retry_src_cid: None,
+            retry_count: 0,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
@@ -2676,19 +2683,39 @@ impl Connection {
                     return Ok(());
                 }
 
-                // A stale Retry (the server answered a token-less PTO retransmit of
-                // our original Initial with a second Retry) can arrive after we have
-                // already consumed the ClientHello for the first Retry. Re-processing
-                // it would take an empty `client_hello` and panic inside the connection
-                // driver, silently killing the handshake until the connect timeout.
-                // RFC 9000 s17.2.5.2: discard any Retry after the first has been
-                // processed. Check this before logging "retrying" so the trace reflects
-                // whether the Retry was actually accepted.
-                let Some(client_hello) = state.client_hello.take() else {
+                // RFC 9000 s17.2.5.2: once the server has answered with a real Initial (which is
+                // what installs Handshake keys), every later Retry must be discarded. Before that
+                // point a Retry is still actionable even if an earlier one was already applied.
+                const MAX_RETRIES: u8 = 4;
+                if self.spaces[SpaceId::Handshake].crypto.is_some() {
+                    trace!("discarding Retry received after handshake keys");
+                    return Ok(());
+                }
+                if self.retry_src_cid == Some(rem_cid) {
+                    trace!("discarding duplicate Retry");
+                    return Ok(());
+                }
+                if self.retry_count >= MAX_RETRIES {
+                    trace!("discarding Retry: {} retries already applied", self.retry_count);
+                    return Ok(());
+                }
+
+                // Retain the ClientHello instead of consuming it. It used to be `take()`n by the
+                // first Retry, so any Retry arriving after that was dropped as "stale" and the
+                // client kept retransmitting its token-less Initial with the original DCID until
+                // the connect deadline, while the server replied Retry once per RTT. Keeping a
+                // copy lets each distinct Retry be applied, bounded by `MAX_RETRIES`.
+                let Some(client_hello) = state.client_hello.clone() else {
                     trace!("discarding stale Retry");
                     return Ok(());
                 };
-                trace!("retrying with CID {}", rem_cid);
+                self.retry_count += 1;
+                trace!(
+                    "retrying with CID {} (retry {}/{})",
+                    rem_cid,
+                    self.retry_count,
+                    MAX_RETRIES
+                );
                 self.retry_src_cid = Some(rem_cid);
                 self.rem_cids.update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
@@ -2710,7 +2737,7 @@ impl Connection {
                     .crypto
                     .push_back(frame::Crypto {
                         offset: 0,
-                        data: client_hello,
+                        data: client_hello.clone(),
                     });
 
                 // Retransmit all 0-RTT data
@@ -2729,7 +2756,9 @@ impl Connection {
                 self.state = State::Handshake(state::Handshake {
                     expected_token: Bytes::new(),
                     rem_cid_set: false,
-                    client_hello: None,
+                    // Retained so a later Retry (fresh token + CID from the server) can still be
+                    // applied instead of being discarded as stale.
+                    client_hello: Some(client_hello),
                 });
                 Ok(())
             }
