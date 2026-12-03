@@ -263,9 +263,9 @@ impl<T: Send + Sync + 'static> quinn::AsyncUdpSocket for NoGsoUdpSocket<T> {
                 self.inner.recv((&self.io).into(), bufs, meta)
             }) {
                 Ok(res) => {
-                    for i in 0..res {
-                        if meta[i].len > 0 && bufs[i].len() > 0 {
-                            self.handshake_dup.note_inbound(bufs[i][0]);
+                    for (buf, received) in bufs.iter().zip(meta.iter()).take(res) {
+                        if let (Some(first), true) = (buf.first(), received.len > 0) {
+                            self.handshake_dup.note_inbound(*first);
                         }
                     }
                     return Poll::Ready(Ok(res));
