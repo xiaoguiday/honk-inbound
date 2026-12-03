@@ -47,7 +47,7 @@ async fn roundtrip(node: &Node) -> anyhow::Result<Vec<u8>> {
     roundtrip_to(node, addr).await
 }
 
-/// The opening flight must be a single datagram.
+/// The opening flight must be a single datagram, whatever the fingerprint.
 ///
 /// A ClientHello over 1200 bytes is split by quinn into two Initial packets
 /// (CRYPTO 0..1141 and 1141..end, each padded to 1200). Some paths drop the
@@ -55,11 +55,15 @@ async fn roundtrip(node: &Node) -> anyhow::Result<Vec<u8>> {
 /// answers nothing at all, so the handshake sits there until a PTO. Keep the
 /// message small enough that this can never happen: the post-quantum hybrid
 /// share alone is 1216 bytes, a classic X25519 share is 32.
-#[test]
-fn client_hello_fits_in_one_initial_datagram() {
+///
+/// Fingerprints are covered too, not just `Plain`. Chrome adds GREASE, ECH
+/// grease and a second key share, which put its ClientHello at 1805 bytes -
+/// the shape that a cellular line dropped 71% of the time.
+fn assert_client_hello_fits(fingerprint: TlsFingerprint) {
     let config = BoringQuicClientConfig::new(BoringQuicOptions {
         alpn_wire: b"\x02h3".to_vec(),
         skip_cert_verify: true,
+        fingerprint,
         ..Default::default()
     })
     .expect("client config");
@@ -92,8 +96,14 @@ fn client_hello_fits_in_one_initial_datagram() {
     // varint, the packet number and the CRYPTO frame header.
     assert!(
         written <= 1100,
-        "ClientHello is {written} bytes and will be split across datagrams"
+        "{fingerprint:?} ClientHello is {written} bytes and will be split across datagrams"
     );
+}
+
+#[test]
+fn client_hello_fits_in_one_initial_datagram() {
+    assert_client_hello_fits(TlsFingerprint::Plain);
+    assert_client_hello_fits(TlsFingerprint::Chrome);
 }
 
 /// ChaCha20-Poly1305 interop: the server is restricted to TLS 1.3

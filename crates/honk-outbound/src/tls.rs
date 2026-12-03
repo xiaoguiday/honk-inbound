@@ -289,12 +289,12 @@ impl TlsConnector {
         let mut cfg = self.connector.configure()?;
         if self.fingerprint.is_chromium() {
             cfg.set_permute_extensions(true);
-            set_key_shares_ssl_ref(&cfg, self.fingerprint)?;
+            set_key_shares_ssl_ref(&cfg, self.fingerprint, false)?;
             if self.alps {
                 add_chrome_alps(&mut cfg)?;
             }
         } else if self.fingerprint != TlsFingerprint::Plain {
-            set_key_shares_ssl_ref(&cfg, self.fingerprint)?;
+            set_key_shares_ssl_ref(&cfg, self.fingerprint, false)?;
         }
         match ech {
             Some(list) => cfg.set_ech_config_list(&list)?,
@@ -351,17 +351,27 @@ impl TlsConnector {
 /// Chrome sends X25519MLKEM768 and X25519 key shares, in that order.
 /// BoringSSL exposes this only through FFI.
 pub(crate) fn set_chrome_key_shares_ssl_ref(ssl: &boring::ssl::SslRef) -> anyhow::Result<()> {
-    set_key_shares_ssl_ref(ssl, TlsFingerprint::Chrome)
+    set_key_shares_ssl_ref(ssl, TlsFingerprint::Chrome, false)
 }
 
 /// Set the per-SSL client key shares for a fingerprint: Chromium profiles
 /// send the MLKEM hybrid first, then X25519; all others send X25519 only.
+///
+/// `single_share` drops the hybrid share even for Chromium. QUIC needs that:
+/// the hybrid share is 1216 bytes and pushes the ClientHello past the 1200-byte
+/// initial MTU, which splits the opening flight into two datagrams - and a path
+/// that drops the tail of that burst leaves the peer with half a ClientHello
+/// and no reason to answer. TLS over TCP has no such budget, so the carriers
+/// pass `false` and keep the browser-exact shares.
 /// BoringSSL exposes this only through FFI.
 pub(crate) fn set_key_shares_ssl_ref(
     ssl: &boring::ssl::SslRef,
     fingerprint: TlsFingerprint,
+    single_share: bool,
 ) -> anyhow::Result<()> {
-    let shares: &[u16] = if fingerprint.is_chromium() {
+    let shares: &[u16] = if single_share {
+        &[SSL_GROUP_X25519]
+    } else if fingerprint.is_chromium() {
         &[SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519]
     } else {
         &[SSL_GROUP_X25519]

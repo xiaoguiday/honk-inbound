@@ -519,7 +519,10 @@ unsafe extern "C" fn on_new_session_cb(
 /// Whether the QUIC ClientHello should offer the post-quantum hybrid share.
 ///
 /// Off by default: the share costs ~1.2 KB, which splits the opening flight
-/// into two datagrams. `HONK_QUIC_PQ=1` opts back in for peers that require it.
+/// into two datagrams - and on a path that drops the tail of a short burst the
+/// peer never reassembles the ClientHello. Applies to every fingerprint, since
+/// the 1200-byte budget is a property of QUIC, not of the browser profile.
+/// `HONK_QUIC_PQ=1` opts back in for peers that require it.
 fn post_quantum_key_share() -> bool {
     static ENABLED: LazyLock<bool> = LazyLock::new(|| {
         std::env::var("HONK_QUIC_PQ").is_ok_and(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
@@ -566,6 +569,9 @@ pub struct BoringQuicClientConfig {
     ctx: SslContext,
     alpn_wire: Vec<u8>,
     fingerprint: TlsFingerprint,
+    /// Offer one classic key share so the ClientHello fits in one Initial.
+    /// False only when `HONK_QUIC_PQ=1` asks for the browser-exact set.
+    single_share: bool,
     ech_config_list: Option<Arc<Vec<u8>>>,
     /// pinSHA256 is in use: resumption disabled (PSK would bypass the pin).
     has_pin: bool,
@@ -654,13 +660,15 @@ impl BoringQuicClientConfig {
         // opening flights on one network and 29% on another, with identical
         // 20 us spacing in both captures.
         //
-        // `Plain` leaves the curve list to BoringSSL, which now leads with
-        // X25519MLKEM768: that one key share is 1216 bytes and puts the
-        // ClientHello at 1493. Pin a single classic share so the flight stays
-        // in one datagram. Fingerprint-bearing configs keep their own curve
-        // list, since imitating a browser with a different key share set
-        // defeats the point; `HONK_QUIC_PQ=1` restores the hybrid share here.
-        if matches!(fingerprint, TlsFingerprint::Plain) && !post_quantum_key_share() {
+        // BoringSSL leads with X25519MLKEM768: that one key share is 1216 bytes
+        // and puts the ClientHello at 1493 (Plain) or 1805 (Chrome, with GREASE
+        // and ECH). Pin a single classic share so the flight stays in one
+        // datagram, whatever the fingerprint. A browser-exact key share set is
+        // worth less than a handshake that finishes: on the failing line the
+        // two-datagram shape only got through 29% of the time. `HONK_QUIC_PQ=1`
+        // restores the hybrid share for peers that require it.
+        let single_share = !post_quantum_key_share();
+        if single_share {
             builder.set_curves_list(crate::tls::QUIC_SINGLE_DATAGRAM_CURVES)?;
         }
         // Client-side TLS 1.3 session ticket cache: a repeat connection to
@@ -679,6 +687,7 @@ impl BoringQuicClientConfig {
             ctx: builder.build(),
             alpn_wire,
             fingerprint,
+            single_share,
             ech_config_list,
             // A resumed PSK skips certificate verification, which would let a
             // connection bypass either kind of pin. Keep the pin variants on
@@ -748,10 +757,9 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
 
         if self.fingerprint.is_chromium() {
             ssl.set_permute_extensions(true);
-            crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint)
-                .expect("SSL_set1_client_key_shares");
-        } else if self.fingerprint != crate::tls::TlsFingerprint::Plain {
-            crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint)
+        }
+        if self.single_share || self.fingerprint != TlsFingerprint::Plain {
+            crate::tls::set_key_shares_ssl_ref(&ssl, self.fingerprint, self.single_share)
                 .expect("SSL_set1_client_key_shares");
         }
         match &self.ech_config_list {
