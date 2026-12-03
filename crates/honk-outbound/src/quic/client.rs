@@ -446,7 +446,14 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                         return Err(error.into());
                     }
                 };
-            match tokio::time::timeout(connect_timeout, connecting).await {
+            // On constrained cellular (QMI) paths the server's Retry has been
+            // observed arriving at ~3.1s, just past the generic 3s connect
+            // timeout. Give each QUIC handshake attempt a dedicated floor so
+            // that a late Retry can still be consumed instead of the
+            // connection being cancelled before it is received. The caller's
+            // overall dial budget still bounds the whole retry loop.
+            let handshake_timeout = connect_timeout.max(Duration::from_secs(8));
+            match tokio::time::timeout(handshake_timeout, connecting).await {
                 Err(_) => {
                     if let Some(observation) = observation.as_mut() {
                         observation.finish(crate::runtime::flow_observation::TransportStatus::Failed, Some(crate::runtime::flow_observation::TransportError::QuicConnectTimeout));
