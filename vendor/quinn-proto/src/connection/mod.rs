@@ -2639,10 +2639,28 @@ impl Connection {
                     return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
                 }
 
-                if self.total_authed_packets > 1
-                            || packet.payload.len() <= 16 // token + 16 byte tag
+                // Do not gate Retry acceptance on `total_authed_packets`. That counter is
+                // incremented for *every* authenticated packet (see
+                // `on_packet_authenticated`), so on a high-latency/lossy path the server's
+                // responses to PTO retransmits push it above 1 before the Retry arrives.
+                // The legitimate Retry was then discarded as "invalid", the client never
+                // installed the token / SCID, and it kept retransmitting the token-less
+                // Initial until the connect deadline. Enabling trace shifted the timing
+                // enough for the Retry to win the race, which is why logging "fixed" it.
+                //
+                // RFC 9000 s17.2.5.2 only requires discarding Retry packets received *after*
+                // the first one has been processed. That is enforced precisely by the
+                // `client_hello.take()` guard below: the first Retry consumes the ClientHello,
+                // every later Retry finds it empty and is discarded as stale.
+                // RFC 9001 s5.2: the Retry integrity tag is computed over the
+                // Original Destination Connection ID (the DCID of the client's first
+                // Initial), which is fixed for the whole connection. `rem_cids.active()`
+                // is NOT that value once a server Initial has been processed (e.g. a
+                // response to a PTO retransmit) and switched the remote CID. Validating
+                // against the rotating CID rejects a legitimate late Retry.
+                if packet.payload.len() <= 16 // token + 16 byte tag
                             || !self.crypto.is_valid_retry(
-                                &self.rem_cids.active(),
+                                &self.initial_dst_cid,
                                 &packet.header_data,
                                 &packet.payload,
                             )
@@ -2658,18 +2676,19 @@ impl Connection {
                     return Ok(());
                 }
 
-                trace!("retrying with CID {}", rem_cid);
                 // A stale Retry (the server answered a token-less PTO retransmit of
                 // our original Initial with a second Retry) can arrive after we have
                 // already consumed the ClientHello for the first Retry. Re-processing
                 // it would take an empty `client_hello` and panic inside the connection
                 // driver, silently killing the handshake until the connect timeout.
                 // RFC 9000 s17.2.5.2: discard any Retry after the first has been
-                // processed.
+                // processed. Check this before logging "retrying" so the trace reflects
+                // whether the Retry was actually accepted.
                 let Some(client_hello) = state.client_hello.take() else {
                     trace!("discarding stale Retry");
                     return Ok(());
                 };
+                trace!("retrying with CID {}", rem_cid);
                 self.retry_src_cid = Some(rem_cid);
                 self.rem_cids.update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
