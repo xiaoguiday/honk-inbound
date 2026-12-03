@@ -21,8 +21,8 @@ use crate::transport_quality::TransportQuality;
 pub mod boring;
 mod client;
 mod endpoint;
-mod first_flight;
 mod flow_control;
+mod handshake_redundancy;
 mod metrics;
 mod path_health;
 mod stream;
@@ -35,7 +35,7 @@ pub use endpoint::{
     client_endpoint, client_endpoint_with_mtu, client_endpoint_with_owner_and_tasks,
     marked_udp_socket,
 };
-pub(crate) use first_flight::FirstFlightDuplicator;
+pub(crate) use handshake_redundancy::HandshakeDuplicator;
 pub use metrics::{
     QuicConnectionMonitor, QuicStatsSnapshot, monitor_quic_connection, quic_stats_snapshot,
     record_quic_path_stall, record_quic_send_timeout,
@@ -99,7 +99,7 @@ pub(crate) const FRONTED_UDP_PAYLOAD_SIZE: u16 = 1452;
 /// Seeded RTT for a fresh QUIC connection, replacing quinn's 333 ms default.
 ///
 /// The opening flight of a handshake is what a burst-dropping last mile eats
-/// (see the `first_flight` adapter), and quinn only re-sends it on PTO, which is
+/// (see the `handshake_redundancy` adapter), and quinn only re-sends it on PTO, which is
 /// derived from this seed. At 333 ms the first retransmission lands at ~1 s and
 /// the second at ~3 s — the exact stall observed on a QMI dial-up line, where a
 /// 3 s dial budget had already expired before the server ever answered. 100 ms

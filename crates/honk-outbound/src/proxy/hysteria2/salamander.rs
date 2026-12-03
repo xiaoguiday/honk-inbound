@@ -173,7 +173,7 @@ pub(super) struct Hy2UdpSocket {
     obfs: Option<Arc<[u8]>>,
     obfs_send: Option<Mutex<Vec<u8>>>,
     hop: Mutex<Option<HopState>>,
-    first_flight: crate::quic::FirstFlightDuplicator,
+    handshake_dup: crate::quic::HandshakeDuplicator,
 }
 
 impl Hy2UdpSocket {
@@ -197,7 +197,7 @@ impl Hy2UdpSocket {
             obfs,
             obfs_send,
             hop: Mutex::new(hop.map(|(ports, interval)| HopState::new(ports, interval))),
-            first_flight: crate::quic::FirstFlightDuplicator::new(),
+            handshake_dup: crate::quic::HandshakeDuplicator::new(),
         }
     }
 
@@ -308,10 +308,10 @@ impl AsyncUdpSocket for Hy2UdpSocket {
             None => transmit.destination,
         };
         self.send_datagram(transmit.contents, destination)?;
-        if self.first_flight.duplicate_this() {
+        if self.handshake_dup.duplicate_this() {
             // Re-sealing a duplicate is fine (salamander salts are per
             // datagram) and the peer only needs one complete ClientHello; see
-            // `quic::first_flight` for why the opening flight is repeated.
+            // `quic::handshake_redundancy` for why the opening flight is repeated.
             let _ = self.send_datagram(transmit.contents, destination);
         }
         Ok(())
@@ -345,6 +345,9 @@ impl AsyncUdpSocket for Hy2UdpSocket {
                             ecn: None,
                             dst_ip: None,
                         };
+                        if len > 0 {
+                            self.handshake_dup.note_inbound(bufs[count][0]);
+                        }
                         count += 1;
                     }
                 }

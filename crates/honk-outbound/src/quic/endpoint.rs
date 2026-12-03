@@ -106,7 +106,7 @@ where
         io,
         inner,
         gso,
-        first_flight: crate::quic::FirstFlightDuplicator::new(),
+        handshake_dup: crate::quic::HandshakeDuplicator::new(),
         _owner: owner,
     });
     Endpoint::new_with_abstract_socket(
@@ -213,7 +213,7 @@ struct NoGsoUdpSocket<T> {
     io: tokio::net::UdpSocket,
     inner: quinn::udp::UdpSocketState,
     gso: bool,
-    first_flight: crate::quic::FirstFlightDuplicator,
+    handshake_dup: crate::quic::HandshakeDuplicator,
     _owner: T,
 }
 
@@ -242,10 +242,10 @@ impl<T: Send + Sync + 'static> quinn::AsyncUdpSocket for NoGsoUdpSocket<T> {
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
         self.send_once(transmit)?;
-        if self.first_flight.duplicate_this() {
+        if self.handshake_dup.duplicate_this() {
             // Best effort: the peer needs one complete ClientHello and drops
             // duplicate packet numbers, so a failed duplicate must not fail
-            // the transmit. See `quic::first_flight` for why this exists.
+            // the transmit. See `quic::handshake_redundancy` for why this exists.
             let _ = self.send_once(transmit);
         }
         Ok(())
@@ -262,7 +262,14 @@ impl<T: Send + Sync + 'static> quinn::AsyncUdpSocket for NoGsoUdpSocket<T> {
             match self.io.try_io(tokio::io::Interest::READABLE, || {
                 self.inner.recv((&self.io).into(), bufs, meta)
             }) {
-                Ok(res) => return Poll::Ready(Ok(res)),
+                Ok(res) => {
+                    for i in 0..res {
+                        if meta[i].len > 0 && bufs[i].len() > 0 {
+                            self.handshake_dup.note_inbound(bufs[i][0]);
+                        }
+                    }
+                    return Poll::Ready(Ok(res));
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Poll::Ready(Err(e)),
             }
@@ -332,7 +339,7 @@ mod tests {
             io,
             inner,
             gso: false,
-            first_flight: crate::quic::FirstFlightDuplicator::new(),
+            handshake_dup: crate::quic::HandshakeDuplicator::new(),
             _owner: SocketOwner {
                 local_addr,
                 _permit: capacity.clone().acquire_owned().await.unwrap(),

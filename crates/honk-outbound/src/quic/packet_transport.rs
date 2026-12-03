@@ -94,7 +94,7 @@ struct TransportQuinnSocket {
     send_error: SharedTransportError,
     recv_error: SharedTransportError,
     recv_waker: SharedRecvWaker,
-    first_flight: crate::quic::FirstFlightDuplicator,
+    handshake_dup: crate::quic::HandshakeDuplicator,
     tasks: std::sync::OnceLock<[crate::runtime::SharedTask; 2]>,
     metrics_enabled: bool,
 }
@@ -344,7 +344,7 @@ impl TransportQuinnSocket {
             send_error,
             recv_error,
             recv_waker,
-            first_flight: crate::quic::FirstFlightDuplicator::new(),
+            handshake_dup: crate::quic::HandshakeDuplicator::new(),
             tasks: std::sync::OnceLock::new(),
             metrics_enabled,
         });
@@ -522,11 +522,11 @@ impl quinn::AsyncUdpSocket for TransportQuinnSocket {
         }
 
         self.enqueue(transmit)?;
-        if self.first_flight.duplicate_this() {
+        if self.handshake_dup.duplicate_this() {
             // A detour still ends in a plain UDP burst from the front node to
             // the node, which loses the trailing datagram of the opening
             // flight exactly like a direct dial does (see
-            // `quic::first_flight`). Queueing the same datagram twice costs
+            // `quic::handshake_redundancy`). Queueing the same datagram twice costs
             // one extra slot and the peer drops the duplicate packet number.
             let _ = self.enqueue(transmit);
         }
@@ -583,6 +583,7 @@ impl quinn::AsyncUdpSocket for TransportQuinnSocket {
                         );
                     }
                     buf[..len].copy_from_slice(&data);
+                    self.handshake_dup.note_inbound(data[0]);
                     *meta_slot = quinn::udp::RecvMeta {
                         addr: self.remote,
                         len,
