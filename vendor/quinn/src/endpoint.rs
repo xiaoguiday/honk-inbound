@@ -771,6 +771,8 @@ impl Drop for EndpointRef {
         if self.shared.ref_count.fetch_sub(1, Ordering::Relaxed) > 1 {
             return;
         }
+        // Temporary diagnostics: the last endpoint handle went away.
+        tracing::info!("last quinn endpoint handle dropped");
 
         let endpoint = &mut *self.0.state.lock().unwrap();
         // If the driver is about to be on its own, ensure it can shut down if the last

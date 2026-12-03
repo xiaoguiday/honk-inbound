@@ -1326,6 +1326,27 @@ impl Connection {
     fn close_inner(&mut self, now: Instant, reason: Close) {
         let was_closed = self.state.is_closed();
         if !was_closed {
+            // Temporary diagnostics: name the closer and the reason.
+            let described = match &reason {
+                Close::Application(frame) => format!(
+                    "application code={} reason={}",
+                    frame.error_code,
+                    String::from_utf8_lossy(&frame.reason)
+                ),
+                Close::Connection(frame) => format!(
+                    "transport code={} frame={:?} reason={}",
+                    frame.error_code,
+                    frame.frame_type,
+                    String::from_utf8_lossy(&frame.reason)
+                ),
+            };
+            tracing::info!(
+                reason = %described,
+                handshaking = self.state.is_handshake(),
+                odcid = %self.initial_dst_cid,
+                handshake_cid = %self.handshake_cid,
+                "connection closed",
+            );
             self.close_common();
             self.set_close_timer(now);
             self.close = true;
