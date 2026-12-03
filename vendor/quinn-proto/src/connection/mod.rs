@@ -2367,6 +2367,15 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        // Temporary diagnostics: any long-header non-Initial datagram reaching a connection.
+        if partial_decode.has_long_header() && !partial_decode.is_initial() {
+            tracing::info!(
+                dst_cid = %partial_decode.dst_cid(),
+                len = partial_decode.len(),
+                remote = %remote,
+                "connection decoding long-header non-Initial datagram",
+            );
+        }
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
@@ -2393,6 +2402,17 @@ impl Connection {
                 packet.payload.len() + packet.header_data.len(),
                 remote,
                 packet.header.dst_cid(),
+            );
+        }
+
+        // Temporary diagnostics: report Retry datagrams that make it into the connection, and
+        // whether the source address matches the one the handshake flight is going to.
+        if matches!(packet.as_ref().map(|p| &p.header), Some(Header::Retry { .. })) {
+            tracing::info!(
+                %remote,
+                expected_remote = %self.path.remote,
+                handshaking = self.is_handshaking(),
+                "connection received a Retry datagram",
             );
         }
 
