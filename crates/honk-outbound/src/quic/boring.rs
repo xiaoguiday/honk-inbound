@@ -516,6 +516,17 @@ unsafe extern "C" fn on_new_session_cb(
     0
 }
 
+/// Whether the QUIC ClientHello should offer the post-quantum hybrid share.
+///
+/// Off by default: the share costs ~1.2 KB, which splits the opening flight
+/// into two datagrams. `HONK_QUIC_PQ=1` opts back in for peers that require it.
+fn post_quantum_key_share() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("HONK_QUIC_PQ").is_ok_and(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+    });
+    *ENABLED
+}
+
 /// Options for [`BoringQuicClientConfig::new`].
 #[derive(Default)]
 pub struct BoringQuicOptions {
@@ -635,6 +646,23 @@ impl BoringQuicClientConfig {
             builder.set_verify_cert_store(crate::tls::root_store()?)?;
         }
         crate::tls::apply_fingerprint_ctx(&mut builder, fingerprint)?;
+        // A QUIC ClientHello has a size budget the TLS one does not: until the
+        // peer's transport parameters arrive, everything has to fit in the
+        // 1200-byte initial MTU. A ClientHello larger than that becomes a
+        // multi-datagram first flight, and some paths drop the tail of such a
+        // burst - measured on a cellular line, the peer answered 80% of
+        // opening flights on one network and 29% on another, with identical
+        // 20 us spacing in both captures.
+        //
+        // `Plain` leaves the curve list to BoringSSL, which now leads with
+        // X25519MLKEM768: that one key share is 1216 bytes and puts the
+        // ClientHello at 1493. Pin a single classic share so the flight stays
+        // in one datagram. Fingerprint-bearing configs keep their own curve
+        // list, since imitating a browser with a different key share set
+        // defeats the point; `HONK_QUIC_PQ=1` restores the hybrid share here.
+        if matches!(fingerprint, TlsFingerprint::Plain) && !post_quantum_key_share() {
+            builder.set_curves_list(crate::tls::QUIC_SINGLE_DATAGRAM_CURVES)?;
+        }
         // Client-side TLS 1.3 session ticket cache: a repeat connection to
         // the same server can resume (and offer 0-RTT early data when the
         // server accepts it). BoringSSL has no implicit internal cache —

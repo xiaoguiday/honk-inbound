@@ -233,6 +233,14 @@ pub(crate) const FIREFOX_SIGALGS: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1
 /// Non-Chromium curves: X25519 first, no MLKEM hybrid (iOS/Safari/Firefox).
 pub(crate) const NON_CHROMIUM_CURVES: &str = "X25519:P-256:P-384:P-521";
 
+/// Curves for a QUIC ClientHello, which has to fit in one 1200-byte datagram.
+///
+/// The X25519MLKEM768 share is 1216 bytes by itself, so offering it pushes the
+/// ClientHello to ~1493 bytes and forces quinn to split the first flight into
+/// two datagrams (CRYPTO 0..1141 and 1141..1493, each padded to 1200). One
+/// X25519 share keeps the whole message under 300 bytes, i.e. one datagram.
+pub(crate) const QUIC_SINGLE_DATAGRAM_CURVES: &str = "X25519:P-256";
+
 // BoringSSL group IDs (ssl.h) for SSL_set1_client_key_shares: Chrome sends
 // exactly two shares, MLKEM hybrid then X25519.
 const SSL_GROUP_X25519_MLKEM768: u16 = 0x11ec;

@@ -47,6 +47,55 @@ async fn roundtrip(node: &Node) -> anyhow::Result<Vec<u8>> {
     roundtrip_to(node, addr).await
 }
 
+/// The opening flight must be a single datagram.
+///
+/// A ClientHello over 1200 bytes is split by quinn into two Initial packets
+/// (CRYPTO 0..1141 and 1141..end, each padded to 1200). Some paths drop the
+/// tail of a two-packet burst, and a peer that only sees half a ClientHello
+/// answers nothing at all, so the handshake sits there until a PTO. Keep the
+/// message small enough that this can never happen: the post-quantum hybrid
+/// share alone is 1216 bytes, a classic X25519 share is 32.
+#[test]
+fn client_hello_fits_in_one_initial_datagram() {
+    let config = BoringQuicClientConfig::new(BoringQuicOptions {
+        alpn_wire: b"\x02h3".to_vec(),
+        skip_cert_verify: true,
+        ..Default::default()
+    })
+    .expect("client config");
+
+    /// Swallows writes and reports "no data yet" on read, so the handshake
+    /// stops right after emitting the ClientHello.
+    struct Sink(Vec<u8>);
+    impl std::io::Read for Sink {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }
+    }
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut ssl = Ssl::new(&config.ctx).expect("SSL_new");
+    ssl.set_hostname("localhost").expect("SNI");
+    let mut stream = boring::ssl::SslStream::new(ssl, Sink(Vec::new())).expect("SslStream");
+    let _ = stream.connect();
+    let written = stream.get_ref().0.len();
+    assert!(written > 0, "client emitted no ClientHello");
+    // 1200-byte datagram minus the QUIC long header, the payload-length
+    // varint, the packet number and the CRYPTO frame header.
+    assert!(
+        written <= 1100,
+        "ClientHello is {written} bytes and will be split across datagrams"
+    );
+}
+
 /// ChaCha20-Poly1305 interop: the server is restricted to TLS 1.3
 /// ChaCha20 so QUIC header protection takes the ChaCha20 path
 /// (regression: the HP block counter was once passed to
