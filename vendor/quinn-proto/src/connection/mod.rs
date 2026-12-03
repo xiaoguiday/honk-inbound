@@ -2672,7 +2672,16 @@ impl Connection {
                                 &packet.payload,
                             )
                 {
-                    trace!("discarding invalid Retry");
+                    // Info level on purpose: the stall this diagnoses only reproduces with
+                    // quinn_proto trace disabled, so a trace-level message would never be visible.
+                    tracing::info!(
+                        odcid = %self.initial_dst_cid,
+                        retry_src_cid = %rem_cid,
+                        header_len = packet.header_data.len(),
+                        payload_len = packet.payload.len(),
+                        has_client_hello = state.client_hello.is_some(),
+                        "discarding invalid Retry",
+                    );
                     // - After the client has received and processed an Initial or Retry
                     //   packet from the server, it MUST discard any subsequent Retry
                     //   packets that it receives.
@@ -2688,7 +2697,10 @@ impl Connection {
                 // point a Retry is still actionable even if an earlier one was already applied.
                 const MAX_RETRIES: u8 = 4;
                 if self.spaces[SpaceId::Handshake].crypto.is_some() {
-                    trace!("discarding Retry received after handshake keys");
+                    tracing::info!(
+                        retry_src_cid = %rem_cid,
+                        "discarding Retry received after handshake keys",
+                    );
                     return Ok(());
                 }
                 if self.retry_src_cid == Some(rem_cid) {
@@ -2696,7 +2708,10 @@ impl Connection {
                     return Ok(());
                 }
                 if self.retry_count >= MAX_RETRIES {
-                    trace!("discarding Retry: {} retries already applied", self.retry_count);
+                    tracing::info!(
+                        retry_count = self.retry_count,
+                        "discarding Retry: retry limit reached",
+                    );
                     return Ok(());
                 }
 
