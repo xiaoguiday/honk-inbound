@@ -406,6 +406,12 @@ impl Endpoint {
                 server_name: server_name.into(),
             },
         );
+        tracing::info!(
+            %remote,
+            loc_cid = %loc_cid,
+            odcid = %remote_id,
+            "client connection created",
+        );
         Ok((ch, conn))
     }
 

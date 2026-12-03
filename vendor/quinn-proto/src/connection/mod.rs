@@ -2383,7 +2383,10 @@ impl Connection {
                 len,
                 %remote,
                 space = ?space,
+                state = state_label(&self.state),
                 state_handshake = self.state.is_handshake(),
+                odcid = %self.initial_dst_cid,
+                handshake_cid = %self.handshake_cid,
                 decoded = decoded.is_some(),
                 decoded_packet = decoded.as_ref().map(|d| d.packet.is_some()).unwrap_or(false),
                 stateless_reset = decoded.as_ref().map(|d| d.stateless_reset).unwrap_or(false),
@@ -2442,6 +2445,7 @@ impl Connection {
 
         let was_closed = self.state.is_closed();
         let was_drained = self.state.is_drained();
+        let was_handshaking = self.state.is_handshake();
 
         let decrypted = match packet {
             None => Err(None),
@@ -2537,6 +2541,18 @@ impl Connection {
         };
 
         self.finish_packet(now, remote, result, was_closed, was_drained);
+
+        // Temporary diagnostics: report the moment a connection stops handshaking.
+        if was_handshaking && !self.state.is_handshake() {
+            tracing::info!(
+                state = state_label(&self.state),
+                odcid = %self.initial_dst_cid,
+                handshake_cid = %self.handshake_cid,
+                error = ?self.error.as_ref().map(|e| e.to_string()),
+                %remote,
+                "connection left handshake state",
+            );
+        }
 
         // The handshake just completed: replay the 1-RTT packets that arrived
         // while it was in progress, in arrival order. RFC 9001 s5.7 permits
@@ -4280,6 +4296,17 @@ impl From<ConnectionError> for io::Error {
             }
         };
         Self::new(kind, x)
+    }
+}
+
+/// Temporary diagnostics helper: stable label for [`State`] (which has no `Debug`).
+fn state_label(state: &State) -> &'static str {
+    match state {
+        State::Handshake(_) => "handshake",
+        State::Established => "established",
+        State::Closed(_) => "closed",
+        State::Draining => "draining",
+        State::Drained => "drained",
     }
 }
 
