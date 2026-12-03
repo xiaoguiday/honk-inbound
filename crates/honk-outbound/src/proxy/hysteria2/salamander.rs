@@ -207,10 +207,13 @@ impl Hy2UdpSocket {
             (Some(password), Some(send_buffer)) => {
                 let mut packet = send_buffer.lock();
                 salamander_seal_into(password, contents, &mut packet);
-                self.socket.try_send_to(&packet, destination)
+                self.socket.try_send_to(&packet, destination)?;
             }
-            _ => self.socket.try_send_to(contents, destination),
+            _ => {
+                self.socket.try_send_to(contents, destination)?;
+            }
         }
+        Ok(())
     }
 }
 
