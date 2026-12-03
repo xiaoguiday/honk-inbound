@@ -167,12 +167,6 @@ pub struct Connection {
     /// The value that the server included in the Source Connection ID field of a Retry packet, if
     /// one was received
     retry_src_cid: Option<ConnectionId>,
-    /// Number of distinct Retry packets applied to this connection.
-    ///
-    /// A server that rejects our token answers every subsequent Initial with a fresh Retry, each
-    /// carrying a new source CID. Retrying is correct, but unbounded retrying only burns the
-    /// connect deadline, so the count is capped.
-    retry_count: u8,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
     /// Whether the spin bit is in use for this connection
@@ -321,7 +315,6 @@ impl Connection {
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
             retry_src_cid: None,
-            retry_count: 0,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
@@ -2684,38 +2677,31 @@ impl Connection {
                 }
 
                 // RFC 9000 s17.2.5.2: once the server has answered with a real Initial (which is
-                // what installs Handshake keys), every later Retry must be discarded. Before that
-                // point a Retry is still actionable even if an earlier one was already applied.
-                const MAX_RETRIES: u8 = 4;
+                // what installs Handshake keys), every later Retry must be discarded.
                 if self.spaces[SpaceId::Handshake].crypto.is_some() {
                     trace!("discarding Retry received after handshake keys");
                     return Ok(());
                 }
-                if self.retry_src_cid == Some(rem_cid) {
-                    trace!("discarding duplicate Retry");
-                    return Ok(());
-                }
-                if self.retry_count >= MAX_RETRIES {
-                    trace!("discarding Retry: {} retries already applied", self.retry_count);
+                // RFC 9000 s17.2.5.2: a client applies exactly one Retry. Applying a second one
+                // resets the Initial space and re-derives the Initial keys from the new CID, so the
+                // ServerHello the server already sent under the previous CID becomes undecryptable
+                // and the handshake starts over. A server that re-sends Retry (for example because
+                // it sees several copies of the same Initial) would then keep resetting us until the
+                // connect deadline expires. Keep the first Retry, discard the rest.
+                if self.retry_src_cid.is_some() {
+                    trace!("discarding Retry: a Retry was already applied");
                     return Ok(());
                 }
 
                 // Retain the ClientHello instead of consuming it. It used to be `take()`n by the
                 // first Retry, so any Retry arriving after that was dropped as "stale" and the
                 // client kept retransmitting its token-less Initial with the original DCID until
-                // the connect deadline, while the server replied Retry once per RTT. Keeping a
-                // copy lets each distinct Retry be applied, bounded by `MAX_RETRIES`.
+                // the connect deadline, while the server replied Retry once per RTT.
                 let Some(client_hello) = state.client_hello.clone() else {
                     trace!("discarding stale Retry");
                     return Ok(());
                 };
-                self.retry_count += 1;
-                trace!(
-                    "retrying with CID {} (retry {}/{})",
-                    rem_cid,
-                    self.retry_count,
-                    MAX_RETRIES
-                );
+                trace!("retrying with CID {}", rem_cid);
                 self.retry_src_cid = Some(rem_cid);
                 self.rem_cids.update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
