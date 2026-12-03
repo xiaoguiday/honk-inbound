@@ -32,6 +32,55 @@ use proto::{
     StreamId, congestion::Controller,
 };
 
+// ── Diagnostic knob: reproduce the COST of trace logging without emitting it ──
+//
+// On the cellular path, `quinn_proto::connection=trace` makes the whole MASQUE
+// link healthy, while the same binary with logging off drops data packets until
+// the tunnel is rebuilt. Every one of those trace points sits inside this
+// driver's lock-held section, so what they add is elapsed time (format + a
+// blocking write to the Mutex-guarded log file). This knob burns that same kind
+// of time with a black-boxed CPU spin and NO log line, so we can tell a pure
+// timing/scheduling effect apart from a side effect of a specific trace point.
+//
+//   HONK_QUIC_DIAG_SPIN_US=N   microseconds of CPU spin per stage (default 0)
+//   HONK_QUIC_DIAG_YIELD=1     instead yield the OS thread per stage (default off)
+//
+// Two independent effects are bundled into a synchronous log write: elapsed
+// time, and handing the OS thread to another runnable task during the syscall.
+// spin mimics the first without yielding; yield_now mimics the second without
+// consuming time. Comparing the two tells which one is the real fix.
+//
+// Applied at the top of each driver poll and after each datagram handed to the
+// socket, i.e. where the trace points cluster. If neither mode reproduces the
+// "logging on" behaviour, the difference is a specific trace point, not cost.
+static DIAG_SPIN_US: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("HONK_QUIC_DIAG_SPIN_US")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+});
+static DIAG_YIELD: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("HONK_QUIC_DIAG_YIELD").is_ok_and(|v| v == "1"));
+
+#[inline]
+fn diag_spin() {
+    if *DIAG_YIELD {
+        std::thread::yield_now();
+    }
+    let us = *DIAG_SPIN_US;
+    if us == 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    let mut acc = 0u64;
+    while std::time::Instant::now() < deadline {
+        acc = acc
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+    }
+    std::hint::black_box(acc);
+}
+
 /// In-progress connection attempt future
 #[derive(Debug)]
 pub struct Connecting {
@@ -260,6 +309,7 @@ impl Future for ConnectionDriver {
     type Output = Result<(), io::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        diag_spin();
         let conn = &mut *self.conn.state.lock("poll");
         let _guard = self.span.enter();
 
@@ -1087,6 +1137,9 @@ impl State {
                 self.buffered_transmit = Some(t);
                 continue;
             }
+
+            // Same cost as the trace point that fires on each emitted datagram.
+            diag_spin();
 
             if transmits >= MAX_TRANSMIT_DATAGRAMS {
                 // TODO: What isn't ideal here yet is that if we don't poll all
