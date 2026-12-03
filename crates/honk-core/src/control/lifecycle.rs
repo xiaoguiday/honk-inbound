@@ -261,7 +261,16 @@ impl ControlPlane {
             let c = self.config.read().await;
             c.global.latency_check_interval_secs
         };
-        let check_timeout = std::time::Duration::from_secs(5);
+        // A probe is a full dial, and a QUIC handshake is several flights; a
+        // flat 5 s aborted handshakes that were still making progress on a
+        // 130 ms path (server flight measured at 3.3-5.1 s), so the node was
+        // marked dead while it was reachable. Follow the dial budget and keep
+        // the QUIC handshake floor.
+        let check_timeout = {
+            let c = self.config.read().await;
+            std::time::Duration::from_millis(c.global.connect_timeout_ms)
+                .max(honk_outbound::quic::MIN_HANDSHAKE_BUDGET)
+        };
 
         {
             let c = self.config.read().await;

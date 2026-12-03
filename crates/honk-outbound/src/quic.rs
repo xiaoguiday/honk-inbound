@@ -105,6 +105,20 @@ pub(crate) const FRONTED_UDP_PAYLOAD_SIZE: u16 = 1452;
 /// first retransmission at ~300 ms.
 pub(crate) const INITIAL_ROUND_TRIP: Duration = Duration::from_millis(100);
 
+/// Floor for the QUIC handshake slice of a dial or a health probe.
+///
+/// A QUIC handshake is not one round trip. Over MASQUE h3 it is: Initial, Retry,
+/// the tokenised Initial, the server's Initial+Handshake flight, and the
+/// client's Finished — five flights, each recoverable only by a PTO. The TCP
+/// shaped `connect_timeout` (3 s by default) gives up while such a handshake is
+/// still progressing.
+///
+/// Measured from a cellular line against a healthy node: Retry at 1.05 s and the
+/// server's Initial+Handshake flight between 3.29 s and 5.13 s, while the 3 s
+/// dial budget and the hard-coded 5 s health-probe budget both fired first, so
+/// the node was reported dead and its handshakes were aborted mid-flight.
+pub const MIN_HANDSHAKE_BUDGET: Duration = Duration::from_secs(8);
+
 /// `HONK_QUIC_BBR=v1|v3`, read once; any other value warns and keeps the default.
 static BBR_VARIANT: LazyLock<BbrVariant> = LazyLock::new(|| match std::env::var("HONK_QUIC_BBR") {
     Ok(value) if !value.trim().is_empty() => parse_bbr_variant(&value).unwrap_or_else(|| {
