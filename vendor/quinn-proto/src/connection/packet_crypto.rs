@@ -19,6 +19,7 @@ pub(super) fn unprotect_header(
             Some(&*crypto.header)
         } else {
             debug!("dropping unexpected 0-RTT packet");
+            tracing::info!("unprotect: dropping unexpected 0-RTT packet");
             return None;
         }
     } else if let Some(space) = partial_decode.space() {
@@ -30,6 +31,12 @@ pub(super) fn unprotect_header(
                 space,
                 partial_decode.len(),
             );
+            tracing::info!(
+                space = ?space,
+                len = partial_decode.len(),
+                dst_cid = %partial_decode.dst_cid(),
+                "unprotect: discarding packet for space without keys",
+            );
             return None;
         }
     } else {
@@ -40,6 +47,7 @@ pub(super) fn unprotect_header(
     let packet = partial_decode.data();
     let stateless_reset = packet.len() >= RESET_TOKEN_SIZE + 5
         && stateless_reset_token.as_deref() == Some(&packet[packet.len() - RESET_TOKEN_SIZE..]);
+    let partial_decode_dst = partial_decode.dst_cid().to_string();
 
     match partial_decode.finish(header_crypto) {
         Ok(packet) => Some(UnprotectHeaderResult {
@@ -52,6 +60,11 @@ pub(super) fn unprotect_header(
         }),
         Err(e) => {
             trace!("unable to complete packet decoding: {}", e);
+            tracing::info!(
+                dst_cid = %partial_decode_dst,
+                error = %e,
+                "unprotect: unable to complete packet decoding",
+            );
             None
         }
     }

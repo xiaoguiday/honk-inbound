@@ -2369,12 +2369,30 @@ impl Connection {
     ) {
         // Temporary diagnostics: any long-header non-Initial datagram reaching a connection.
         if partial_decode.has_long_header() && !partial_decode.is_initial() {
+            let space = partial_decode.space();
+            let dst_cid = partial_decode.dst_cid().to_string();
+            let len = partial_decode.len();
+            let decoded = packet_crypto::unprotect_header(
+                partial_decode,
+                &self.spaces,
+                self.zero_rtt_crypto.as_ref(),
+                self.peer_params.stateless_reset_token,
+            );
             tracing::info!(
-                dst_cid = %partial_decode.dst_cid(),
-                len = partial_decode.len(),
-                remote = %remote,
+                dst_cid = %dst_cid,
+                len,
+                %remote,
+                space = ?space,
+                state_handshake = self.state.is_handshake(),
+                decoded = decoded.is_some(),
+                decoded_packet = decoded.as_ref().map(|d| d.packet.is_some()).unwrap_or(false),
+                stateless_reset = decoded.as_ref().map(|d| d.stateless_reset).unwrap_or(false),
                 "connection decoding long-header non-Initial datagram",
             );
+            if let Some(decoded) = decoded {
+                self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
+            }
+            return;
         }
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
@@ -2411,6 +2429,7 @@ impl Connection {
             tracing::info!(
                 %remote,
                 expected_remote = %self.path.remote,
+                dst_cid = %packet.as_ref().map(|p| p.header.dst_cid().to_string()).unwrap_or_default(),
                 handshaking = self.is_handshaking(),
                 "connection received a Retry datagram",
             );
