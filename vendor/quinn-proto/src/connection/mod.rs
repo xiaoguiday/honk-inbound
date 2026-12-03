@@ -2645,6 +2645,17 @@ impl Connection {
                 if self.side.is_server() {
                     return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
                 }
+                tracing::info!(
+                    local_cid = %self.handshake_cid,
+                    odcid = %self.initial_dst_cid,
+                    retry_src_cid = %rem_cid,
+                    header_len = packet.header_data.len(),
+                    payload_len = packet.payload.len(),
+                    has_client_hello = state.client_hello.is_some(),
+                    handshake_keys = self.spaces[SpaceId::Handshake].crypto.is_some(),
+                    retry_count = self.retry_count,
+                    "Retry packet reached the connection",
+                );
 
                 // Do not gate Retry acceptance on `total_authed_packets`. That counter is
                 // incremented for *every* authenticated packet (see
@@ -2721,11 +2732,11 @@ impl Connection {
                 // the connect deadline, while the server replied Retry once per RTT. Keeping a
                 // copy lets each distinct Retry be applied, bounded by `MAX_RETRIES`.
                 let Some(client_hello) = state.client_hello.clone() else {
-                    trace!("discarding stale Retry");
+                    tracing::info!(retry_src_cid = %rem_cid, "discarding stale Retry");
                     return Ok(());
                 };
                 self.retry_count += 1;
-                trace!(
+                tracing::info!(
                     "retrying with CID {} (retry {}/{})",
                     rem_cid,
                     self.retry_count,
