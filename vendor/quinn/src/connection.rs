@@ -269,7 +269,6 @@ impl Future for ConnectionDriver {
         }
         let mut keep_going = conn.drive_transmit(cx).inspect_err(|_| {
             // Transmit failed, so close the connection and clean state before returning the error.
-            tracing::info!("quinn connection driver transmit failed; closing connection");
             if !conn.inner.is_closed() {
                 conn.implicit_close(&self.conn.shared);
             }
@@ -971,12 +970,6 @@ impl Drop for ConnectionRef {
 
         let conn = &mut *self.state.lock("drop");
 
-        // Temporary diagnostics: the last handle went away while the connection was alive.
-        tracing::info!(
-            handshaking = conn.inner.is_handshaking(),
-            closed = conn.inner.is_closed(),
-            "last quinn connection handle dropped",
-        );
         if !conn.inner.is_closed() {
             // If the driver is alive, it's just it and us, so we'd better shut it down. If it's
             // not, we can't do any harm. If there were any streams being opened, then either
@@ -1272,12 +1265,6 @@ impl State {
     }
 
     fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
-        // Temporary diagnostics: application-level close of a quinn connection.
-        tracing::info!(
-            %error_code,
-            reason = %String::from_utf8_lossy(&reason),
-            "quinn connection close requested",
-        );
         self.inner.close(self.runtime.now(), error_code, reason);
         self.terminate(ConnectionError::LocallyClosed, shared);
         self.wake();

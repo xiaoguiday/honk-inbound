@@ -353,12 +353,6 @@ async fn race_quic_connection(
         None => None,
     };
     let ctx = *ctx;
-    tracing::info!(
-        node = %node.name,
-        candidates = endpoints.len(),
-        detour = detour.is_some(),
-        "masque QUIC race starting",
-    );
     crate::address_race::race_resolved_addrs(endpoints, |endpoint| async move {
         let established =
             quic_connection_to(node, endpoint, sni, connect_timeout, detour, carrier, &ctx).await?;
@@ -375,28 +369,6 @@ async fn race_quic_connection(
 /// `carrier` is the front `race_quic_connection` resolved for this dial,
 /// present exactly when `detour` is: the handshake reuses it instead of
 /// selecting a group front again per attempted address.
-/// Temporary diagnostics: uniquely identify one QUIC dial attempt, so journal lines can be
-/// correlated with a wire capture even when the future is cancelled mid-flight.
-static DIAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-struct DialGuard {
-    id: u64,
-    addr: SocketAddr,
-    finished: bool,
-}
-
-impl Drop for DialGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            tracing::info!(
-                dial_id = self.id,
-                addr = %self.addr,
-                "masque QUIC dial future dropped before completion",
-            );
-        }
-    }
-}
-
 async fn quic_connection_to(
     node: &Node,
     endpoint: SocketAddr,
@@ -406,19 +378,6 @@ async fn quic_connection_to(
     carrier: Option<uuid::Uuid>,
     ctx: &crate::proxy::detour::DetourDialCtx,
 ) -> anyhow::Result<EstablishedQuic> {
-    let dial_id = DIAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut guard = DialGuard {
-        id: dial_id,
-        addr: endpoint,
-        finished: false,
-    };
-    tracing::info!(
-        dial_id,
-        addr = %endpoint,
-        detour = detour.is_some(),
-        connect_timeout_ms = connect_timeout.as_millis() as u64,
-        "masque QUIC dial start",
-    );
     let client = build_client_config(node, detour.is_some())?;
     // A detour cannot give us a real UDP socket, but it can give us a framed
     // UDP transport pinned to the WARP endpoint.
@@ -461,11 +420,6 @@ async fn quic_connection_to(
             "race_quic_connection resolves the carrier exactly when a detour is present"
         ),
     };
-    tracing::info!(
-        dial_id,
-        local = ?quinn_endpoint.local_addr().ok(),
-        "masque QUIC dial endpoint ready",
-    );
     let connecting = quinn_endpoint
         .connect_with(client, endpoint, sni)
         .map_err(|error| {
@@ -476,18 +430,12 @@ async fn quic_connection_to(
     // transport rejection, receive error). Surface it while the packet
     // endpoint is still alive, otherwise every fronted failure looks alike.
     match tokio::time::timeout(connect_timeout, connecting).await {
-        Ok(Ok(connection)) => {
-            guard.finished = true;
-            tracing::info!(dial_id, addr = %endpoint, "masque QUIC dial established");
-            Ok(EstablishedQuic {
-                connection,
-                endpoint: quinn_endpoint,
-                packet: packet_endpoint,
-            })
-        }
+        Ok(Ok(connection)) => Ok(EstablishedQuic {
+            connection,
+            endpoint: quinn_endpoint,
+            packet: packet_endpoint,
+        }),
         Ok(Err(error)) => {
-            guard.finished = true;
-            tracing::info!(dial_id, addr = %endpoint, error = %error, "masque QUIC dial failed");
             let cause = packet_endpoint
                 .as_ref()
                 .and_then(|packet| packet.terminal_error())
@@ -499,8 +447,6 @@ async fn quic_connection_to(
             );
         }
         Err(_) => {
-            guard.finished = true;
-            tracing::info!(dial_id, addr = %endpoint, "masque QUIC dial timed out");
             let cause = packet_endpoint
                 .as_ref()
                 .and_then(|packet| packet.terminal_error())

@@ -218,21 +218,6 @@ impl Endpoint {
         let addresses = FourTuple { remote, local_ip };
         let dst_cid = event.first_decode.dst_cid();
 
-        if event.first_decode.has_long_header() && !event.first_decode.is_initial() {
-            // Temporary diagnostics: a long-header non-Initial datagram (Retry, Handshake,
-            // 0-RTT) is rare, so log the routing decision at info level.
-            let routed = self.index.get(&addresses, &event.first_decode);
-            tracing::info!(
-                ?remote,
-                ?local_ip,
-                dst_cid = %dst_cid,
-                datagram_len,
-                routed = routed.is_some(),
-                routed_to_connection = matches!(routed, Some(RouteDatagramTo::Connection(_))),
-                "endpoint got long-header non-Initial datagram",
-            );
-        }
-
         if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
             // Handle packet on existing connection
             match route_to {
@@ -405,12 +390,6 @@ impl Endpoint {
                 token_store: config.token_store,
                 server_name: server_name.into(),
             },
-        );
-        tracing::info!(
-            %remote,
-            loc_cid = %loc_cid,
-            odcid = %remote_id,
-            "client connection created",
         );
         Ok((ch, conn))
     }

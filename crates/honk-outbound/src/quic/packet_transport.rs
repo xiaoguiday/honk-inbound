@@ -574,14 +574,6 @@ impl quinn::AsyncUdpSocket for TransportQuinnSocket {
                         continue;
                     }
                     let len = data.len();
-                    // Temporary diagnostics: a QUIC Retry has a long header with type bits 0b11.
-                    if len >= 5 && data[0] & 0xF0 == 0xF0 {
-                        tracing::info!(
-                            len,
-                            head = %format!("{:02x?}", &data[..len.min(24)]),
-                            "QUIC adapter saw a Retry-looking datagram from detour transport"
-                        );
-                    }
                     buf[..len].copy_from_slice(&data);
                     self.handshake_dup.note_inbound(data[0]);
                     *meta_slot = quinn::udp::RecvMeta {

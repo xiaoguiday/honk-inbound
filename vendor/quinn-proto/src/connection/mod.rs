@@ -1326,27 +1326,6 @@ impl Connection {
     fn close_inner(&mut self, now: Instant, reason: Close) {
         let was_closed = self.state.is_closed();
         if !was_closed {
-            // Temporary diagnostics: name the closer and the reason.
-            let described = match &reason {
-                Close::Application(frame) => format!(
-                    "application code={} reason={}",
-                    frame.error_code,
-                    String::from_utf8_lossy(&frame.reason)
-                ),
-                Close::Connection(frame) => format!(
-                    "transport code={} frame={:?} reason={}",
-                    frame.error_code,
-                    frame.frame_type,
-                    String::from_utf8_lossy(&frame.reason)
-                ),
-            };
-            tracing::info!(
-                reason = %described,
-                handshaking = self.state.is_handshake(),
-                odcid = %self.initial_dst_cid,
-                handshake_cid = %self.handshake_cid,
-                "connection closed",
-            );
             self.close_common();
             self.set_close_timer(now);
             self.close = true;
@@ -2388,36 +2367,6 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
-        // Temporary diagnostics: any long-header non-Initial datagram reaching a connection.
-        if partial_decode.has_long_header() && !partial_decode.is_initial() {
-            let space = partial_decode.space();
-            let dst_cid = partial_decode.dst_cid().to_string();
-            let len = partial_decode.len();
-            let decoded = packet_crypto::unprotect_header(
-                partial_decode,
-                &self.spaces,
-                self.zero_rtt_crypto.as_ref(),
-                self.peer_params.stateless_reset_token,
-            );
-            tracing::info!(
-                dst_cid = %dst_cid,
-                len,
-                %remote,
-                space = ?space,
-                state = state_label(&self.state),
-                state_handshake = self.state.is_handshake(),
-                odcid = %self.initial_dst_cid,
-                handshake_cid = %self.handshake_cid,
-                decoded = decoded.is_some(),
-                decoded_packet = decoded.as_ref().map(|d| d.packet.is_some()).unwrap_or(false),
-                stateless_reset = decoded.as_ref().map(|d| d.stateless_reset).unwrap_or(false),
-                "connection decoding long-header non-Initial datagram",
-            );
-            if let Some(decoded) = decoded {
-                self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
-            }
-            return;
-        }
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
@@ -2447,18 +2396,6 @@ impl Connection {
             );
         }
 
-        // Temporary diagnostics: report Retry datagrams that make it into the connection, and
-        // whether the source address matches the one the handshake flight is going to.
-        if matches!(packet.as_ref().map(|p| &p.header), Some(Header::Retry { .. })) {
-            tracing::info!(
-                %remote,
-                expected_remote = %self.path.remote,
-                dst_cid = %packet.as_ref().map(|p| p.header.dst_cid().to_string()).unwrap_or_default(),
-                handshaking = self.is_handshaking(),
-                "connection received a Retry datagram",
-            );
-        }
-
         if self.is_handshaking() && remote != self.path.remote {
             debug!("discarding packet with unexpected remote during handshake");
             return;
@@ -2466,7 +2403,6 @@ impl Connection {
 
         let was_closed = self.state.is_closed();
         let was_drained = self.state.is_drained();
-        let was_handshaking = self.state.is_handshake();
 
         let decrypted = match packet {
             None => Err(None),
@@ -2562,18 +2498,6 @@ impl Connection {
         };
 
         self.finish_packet(now, remote, result, was_closed, was_drained);
-
-        // Temporary diagnostics: report the moment a connection stops handshaking.
-        if was_handshaking && !self.state.is_handshake() {
-            tracing::info!(
-                state = state_label(&self.state),
-                odcid = %self.initial_dst_cid,
-                handshake_cid = %self.handshake_cid,
-                error = ?self.error.as_ref().map(|e| e.to_string()),
-                %remote,
-                "connection left handshake state",
-            );
-        }
 
         // The handshake just completed: replay the 1-RTT packets that arrived
         // while it was in progress, in arrival order. RFC 9001 s5.7 permits
@@ -2721,17 +2645,6 @@ impl Connection {
                 if self.side.is_server() {
                     return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
                 }
-                tracing::info!(
-                    local_cid = %self.handshake_cid,
-                    odcid = %self.initial_dst_cid,
-                    retry_src_cid = %rem_cid,
-                    header_len = packet.header_data.len(),
-                    payload_len = packet.payload.len(),
-                    has_client_hello = state.client_hello.is_some(),
-                    handshake_keys = self.spaces[SpaceId::Handshake].crypto.is_some(),
-                    retry_count = self.retry_count,
-                    "Retry packet reached the connection",
-                );
 
                 // Do not gate Retry acceptance on `total_authed_packets`. That counter is
                 // incremented for *every* authenticated packet (see
@@ -2759,16 +2672,7 @@ impl Connection {
                                 &packet.payload,
                             )
                 {
-                    // Info level on purpose: the stall this diagnoses only reproduces with
-                    // quinn_proto trace disabled, so a trace-level message would never be visible.
-                    tracing::info!(
-                        odcid = %self.initial_dst_cid,
-                        retry_src_cid = %rem_cid,
-                        header_len = packet.header_data.len(),
-                        payload_len = packet.payload.len(),
-                        has_client_hello = state.client_hello.is_some(),
-                        "discarding invalid Retry",
-                    );
+                    trace!("discarding invalid Retry");
                     // - After the client has received and processed an Initial or Retry
                     //   packet from the server, it MUST discard any subsequent Retry
                     //   packets that it receives.
@@ -2784,10 +2688,7 @@ impl Connection {
                 // point a Retry is still actionable even if an earlier one was already applied.
                 const MAX_RETRIES: u8 = 4;
                 if self.spaces[SpaceId::Handshake].crypto.is_some() {
-                    tracing::info!(
-                        retry_src_cid = %rem_cid,
-                        "discarding Retry received after handshake keys",
-                    );
+                    trace!("discarding Retry received after handshake keys");
                     return Ok(());
                 }
                 if self.retry_src_cid == Some(rem_cid) {
@@ -2795,10 +2696,7 @@ impl Connection {
                     return Ok(());
                 }
                 if self.retry_count >= MAX_RETRIES {
-                    tracing::info!(
-                        retry_count = self.retry_count,
-                        "discarding Retry: retry limit reached",
-                    );
+                    trace!("discarding Retry: {} retries already applied", self.retry_count);
                     return Ok(());
                 }
 
@@ -2808,11 +2706,11 @@ impl Connection {
                 // the connect deadline, while the server replied Retry once per RTT. Keeping a
                 // copy lets each distinct Retry be applied, bounded by `MAX_RETRIES`.
                 let Some(client_hello) = state.client_hello.clone() else {
-                    tracing::info!(retry_src_cid = %rem_cid, "discarding stale Retry");
+                    trace!("discarding stale Retry");
                     return Ok(());
                 };
                 self.retry_count += 1;
-                tracing::info!(
+                trace!(
                     "retrying with CID {} (retry {}/{})",
                     rem_cid,
                     self.retry_count,
@@ -4317,17 +4215,6 @@ impl From<ConnectionError> for io::Error {
             }
         };
         Self::new(kind, x)
-    }
-}
-
-/// Temporary diagnostics helper: stable label for [`State`] (which has no `Debug`).
-fn state_label(state: &State) -> &'static str {
-    match state {
-        State::Handshake(_) => "handshake",
-        State::Established => "established",
-        State::Closed(_) => "closed",
-        State::Draining => "draining",
-        State::Drained => "drained",
     }
 }
 
