@@ -22,7 +22,6 @@ pub mod boring;
 mod client;
 mod endpoint;
 mod flow_control;
-mod handshake_redundancy;
 mod metrics;
 mod path_health;
 mod stream;
@@ -35,7 +34,6 @@ pub use endpoint::{
     client_endpoint, client_endpoint_with_mtu, client_endpoint_with_owner_and_tasks,
     marked_udp_socket,
 };
-pub(crate) use handshake_redundancy::HandshakeDuplicator;
 pub use metrics::{
     QuicConnectionMonitor, QuicStatsSnapshot, monitor_quic_connection, quic_stats_snapshot,
     record_quic_path_stall, record_quic_send_timeout,
@@ -98,13 +96,13 @@ pub(crate) const FRONTED_UDP_PAYLOAD_SIZE: u16 = 1452;
 
 /// Seeded RTT for a fresh QUIC connection, replacing quinn's 333 ms default.
 ///
-/// The opening flight of a handshake is what a burst-dropping last mile eats
-/// (see the `handshake_redundancy` adapter), and quinn only re-sends it on PTO, which is
-/// derived from this seed. At 333 ms the first retransmission lands at ~1 s and
-/// the second at ~3 s — the exact stall observed on a QMI dial-up line, where a
-/// 3 s dial budget had already expired before the server ever answered. 100 ms
-/// matches quic-go's `DefaultInitialRTT`, so a client-side PTO here is no more
-/// aggressive than the reference hysteria/quic-go clients on the same paths.
+/// Everything a handshake retransmits is paced by PTO, and PTO is derived from
+/// this seed. At the 333 ms default the first retransmission lands at ~1 s and
+/// the second at ~3 s, so on a 130 ms path a handshake that loses one flight
+/// spends its entire dial budget waiting. 100 ms matches quic-go's
+/// `DefaultInitialRTT`, so a client-side PTO here is no more aggressive than
+/// the reference hysteria/quic-go clients on the same paths, and it puts the
+/// first retransmission at ~300 ms.
 pub(crate) const INITIAL_ROUND_TRIP: Duration = Duration::from_millis(100);
 
 /// `HONK_QUIC_BBR=v1|v3`, read once; any other value warns and keeps the default.

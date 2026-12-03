@@ -106,7 +106,6 @@ where
         io,
         inner,
         gso,
-        handshake_dup: crate::quic::HandshakeDuplicator::new(),
         _owner: owner,
     });
     Endpoint::new_with_abstract_socket(
@@ -213,7 +212,6 @@ struct NoGsoUdpSocket<T> {
     io: tokio::net::UdpSocket,
     inner: quinn::udp::UdpSocketState,
     gso: bool,
-    handshake_dup: crate::quic::HandshakeDuplicator,
     _owner: T,
 }
 
@@ -227,28 +225,15 @@ impl<T> std::fmt::Debug for NoGsoUdpSocket<T> {
     }
 }
 
-impl<T> NoGsoUdpSocket<T> {
-    fn send_once(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        self.io.try_io(tokio::io::Interest::WRITABLE, || {
-            self.inner.send((&self.io).into(), transmit)
-        })
-    }
-}
-
 impl<T: Send + Sync + 'static> quinn::AsyncUdpSocket for NoGsoUdpSocket<T> {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
         Box::pin(NoGsoUdpPoller { socket: self })
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        self.send_once(transmit)?;
-        if self.handshake_dup.duplicate_this() {
-            // Best effort: the peer needs one complete ClientHello and drops
-            // duplicate packet numbers, so a failed duplicate must not fail
-            // the transmit. See `quic::handshake_redundancy` for why this exists.
-            let _ = self.send_once(transmit);
-        }
-        Ok(())
+        self.io.try_io(tokio::io::Interest::WRITABLE, || {
+            self.inner.send((&self.io).into(), transmit)
+        })
     }
 
     fn poll_recv(
@@ -262,14 +247,7 @@ impl<T: Send + Sync + 'static> quinn::AsyncUdpSocket for NoGsoUdpSocket<T> {
             match self.io.try_io(tokio::io::Interest::READABLE, || {
                 self.inner.recv((&self.io).into(), bufs, meta)
             }) {
-                Ok(res) => {
-                    for (buf, received) in bufs.iter().zip(meta.iter()).take(res) {
-                        if let (Some(first), true) = (buf.first(), received.len > 0) {
-                            self.handshake_dup.note_inbound(*first);
-                        }
-                    }
-                    return Poll::Ready(Ok(res));
-                }
+                Ok(res) => return Poll::Ready(Ok(res)),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Poll::Ready(Err(e)),
             }
@@ -339,7 +317,6 @@ mod tests {
             io,
             inner,
             gso: false,
-            handshake_dup: crate::quic::HandshakeDuplicator::new(),
             _owner: SocketOwner {
                 local_addr,
                 _permit: capacity.clone().acquire_owned().await.unwrap(),

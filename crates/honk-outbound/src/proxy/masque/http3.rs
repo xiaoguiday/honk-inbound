@@ -66,6 +66,23 @@ const MAX_UDP_PAYLOAD_SIZE: u16 = crate::quic::FRONTED_UDP_PAYLOAD_SIZE;
 /// `max_datagram_frame_size`, capped at `u16::MAX`.
 const DATAGRAM_BUFFER_SIZE: usize = 1024 * 1024;
 
+/// Floor for the QUIC handshake slice of a dial, applied before the caller's
+/// `connect_timeout`.
+///
+/// A QUIC handshake is not one round trip. Over MASQUE h3 it is: Initial, Retry,
+/// the tokenised Initial, the server's Initial+Handshake flight, and the
+/// client's Finished — five flights, each of which can be lost and recovered by
+/// a PTO. `connect_timeout` is shaped after a TCP connect (3 s by default) and
+/// one RTT, so on a 130 ms path the client gives up while the handshake is still
+/// progressing.
+///
+/// Measured from a cellular line, one dial to a healthy node: Retry at 1.05 s,
+/// server flight at 3.29 s, 1-RTT at ~3.4 s, with the client's own deadline
+/// firing at 3.0 s and killing a handshake that was one flight short of done.
+/// A floor of 8 s covers that same sequence with room for two lost flights,
+/// while the caller's overall dial budget still bounds a genuinely dead node.
+const MIN_QUIC_HANDSHAKE_BUDGET: Duration = Duration::from_secs(8);
+
 /// QUIC DATAGRAM context ID reserved for IP payloads (RFC 9484 section 5).
 const IP_CONTEXT_ID: u64 = 0;
 
@@ -429,7 +446,11 @@ async fn quic_connection_to(
     // the adapter workers know the datagram-level cause (send queue closed,
     // transport rejection, receive error). Surface it while the packet
     // endpoint is still alive, otherwise every fronted failure looks alike.
-    match tokio::time::timeout(connect_timeout, connecting).await {
+    //
+    // The budget covers the whole handshake, not a TCP-shaped single RTT; see
+    // `MIN_QUIC_HANDSHAKE_BUDGET`.
+    let handshake_budget = connect_timeout.max(MIN_QUIC_HANDSHAKE_BUDGET);
+    match tokio::time::timeout(handshake_budget, connecting).await {
         Ok(Ok(connection)) => Ok(EstablishedQuic {
             connection,
             endpoint: quinn_endpoint,
@@ -453,7 +474,7 @@ async fn quic_connection_to(
                 .map(|cause| format!("; transport error: {cause}"))
                 .unwrap_or_default();
             anyhow::bail!(
-                "masque node {}: QUIC handshake to {endpoint} timed out after {connect_timeout:?}{cause}",
+                "masque node {}: QUIC handshake to {endpoint} timed out after {handshake_budget:?}{cause}",
                 node.name
             );
         }
