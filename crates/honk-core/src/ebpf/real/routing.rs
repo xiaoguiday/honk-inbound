@@ -13,6 +13,19 @@ use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::fd::{FromRawFd, OwnedFd};
 
+/// Programs that carry the `honk_route_slotN` subprogram and therefore accept
+/// the generated routing extension.
+///
+/// Programs that carry the routing extension slot and receive the freplace link.
+///
+/// The WAN egress routing slot is hosted on the `wan_egress_l2/l3` TC entry
+/// classifiers rather than the `wan_egress_{tcp,udp}_tail` jump-table members:
+/// Linux 7.2+ refuses an EXT link against a tail-call target (EBUSY,
+/// CVE-2024-47794), so the tails cannot be freplace targets themselves. The
+/// entry classifiers are attached straight to the hook (never tail-called), so
+/// their slot call can be replaced on every supported kernel. The entry computes
+/// the decision and carries it to the tail through `PKT_SCRATCH_KEY`. The LAN
+/// ingress classifiers are likewise attached directly and take the link itself.
 const ROUTING_TARGETS: [&str; 4] = [
     "lan_ingress_l2",
     "lan_ingress_l3",
@@ -54,6 +67,7 @@ struct RoutingMaps {
 }
 
 struct Target {
+    name: &'static str,
     fd: ProgramFd,
     function_id: u32,
     btf: Btf,
@@ -144,7 +158,6 @@ fn routing_decision_layout(btf: &btf::Btf, slot: &str) -> Option<()> {
     let output_fields = [
         ("decision", offset_of!(KernelRouteOutput, decision)),
         ("flags", offset_of!(KernelRouteOutput, flags)),
-        ("padding", offset_of!(KernelRouteOutput, padding)),
         ("generation", offset_of!(KernelRouteOutput, generation)),
         ("policy_id", offset_of!(KernelRouteOutput, policy_id)),
         ("fact_state", offset_of!(KernelRouteOutput, fact_state)),
@@ -164,15 +177,6 @@ fn routing_decision_layout(btf: &btf::Btf, slot: &str) -> Option<()> {
         let member = output + 12 + index * 12;
         if btf.string(read(member)?) != Some(name) || read(member + 8)? != offset as u32 * 8 {
             return None;
-        }
-        if name == "padding" {
-            let padding = btf.resolve_modifiers(read(member + 4)?)?;
-            if btf.kind(padding)? != 3
-                || read(padding + 20)? != 4
-                || !btf.unsigned_integer_width(read(padding + 12)?, 1)
-            {
-                return None;
-            }
         }
         if name == "input" {
             let input = btf.resolve_composite(read(member + 4)?)?;
@@ -344,7 +348,8 @@ fn attach_extension(program: &OwnedFd, target: &Target) -> anyhow::Result<OwnedF
     attr.link_create.attach_type = 0;
     bpf_fd(bpf_cmd::BPF_LINK_CREATE, &mut attr).map_err(|error| {
         anyhow::anyhow!(
-            "BPF_LINK_CREATE EXT target btf {}: {error}",
+            "BPF_LINK_CREATE EXT target '{}' btf {}: {error}",
+            target.name,
             target.function_id
         )
     })
@@ -364,7 +369,7 @@ fn create_maps(
 ) -> anyhow::Result<RoutingMaps> {
     let mut domain = RoutingDomain::create(DOMAIN_MAP_CAPACITY, BPF_F_NO_PREALLOC)?;
     for (key, value) in domain_entries {
-        domain.insert(&key.data, value, 0)?;
+        domain.insert(key.data, value, 0)?;
     }
     Ok(RoutingMaps {
         destination_v4: create_lpm(&facts.destination_v4)?,
@@ -458,7 +463,7 @@ impl RealEbpfBackend {
             .filter(|generation| *generation <= DNS_ROUTE_GENERATION_MAX)
             .ok_or_else(|| anyhow::anyhow!("routing generation counter exhausted"))?;
         // The process singleton lock serializes reservations across backend lifetimes.
-        self.routing_generation_sequence.set(0, &generation, 0)?;
+        self.routing_generation_sequence.set(0, generation, 0)?;
         Ok(generation)
     }
 
@@ -467,7 +472,7 @@ impl RealEbpfBackend {
         value: RoutingPolicyDescriptor,
     ) -> anyhow::Result<RoutingDescriptor> {
         let mut descriptor = RoutingDescriptor::create(1, 0)?;
-        descriptor.set(0, &value, 0)?;
+        descriptor.set(0, value, 0)?;
         let root = self
             .bpf_mut()?
             .map_mut(ROUTING_POLICY_ROOT_NAME)
@@ -516,6 +521,7 @@ impl RealEbpfBackend {
             let btf = Btf::parse(&bytes, Default::default())?;
             let function_id = btf.id_by_type_name_kind(slot_name, BtfKind::Func)?;
             result.push(Target {
+                name,
                 fd,
                 function_id,
                 btf,
@@ -619,6 +625,7 @@ impl RealEbpfBackend {
         loader.override_global("PARAM", &param, true);
         let mut bpf = loader.load(obj)?;
         layout::validate_loaded_maps(&bpf)?;
+        bindings::populate_wan_tails(&mut bpf)?;
         let retirement_grace_inner = retirement::init_retirement_grace(&mut bpf)?;
         let tcp_live_pins = tcp_binding::take_live_pins(&mut bpf)?;
         Ok(Self {
@@ -657,8 +664,6 @@ impl RealEbpfBackend {
             receive_trace_available: false,
             #[cfg(feature = "native-api")]
             receive_trace_attempted: false,
-            #[cfg(feature = "native-api")]
-            receive_trace_retry_at: None,
             udp_staging_quiesce_incomplete: false,
             aux_deletes: Default::default(),
         })

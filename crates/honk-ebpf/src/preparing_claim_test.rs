@@ -45,9 +45,10 @@ pub fn preparing_claim_interleaving_test(ctx: *mut __sk_buff) -> c_long {
     let Some(key) = PREPARING_TEST_KEY.get(zero) else {
         return TC_ACT_SHOT;
     };
-    let Some(incarnation) = claim_udp_preparing(key, &[0x02, 0, 0, 0, 0, 1]) else {
+    let incarnation = claim_udp_preparing(key, &[0x02, 0, 0, 0, 0, 1]);
+    if incarnation == 0 {
         return TC_ACT_SHOT;
-    };
+    }
     unsafe {
         (&raw mut (*ctx).cb[1]).write_volatile(incarnation as u32);
         (&raw mut (*ctx).cb[2]).write_volatile((incarnation >> 32) as u32);
@@ -83,7 +84,7 @@ pub fn preparing_claim_interleaving_test(ctx: *mut __sk_buff) -> c_long {
         scratch.redirect.decision_token = token;
         scratch.redirect_key = honk_ebpf_common::RedirectTuple::from_tuples(key);
         if ROUTING_HANDOFF_MAP
-            .insert(key, &FlowMapValue::new(scratch.handoff), BPF_NOEXIST as u64)
+            .insert(key, FlowMapValue::new(scratch.handoff), BPF_NOEXIST as u64)
             .is_err()
         {
             return TC_ACT_SHOT;
@@ -92,7 +93,7 @@ pub fn preparing_claim_interleaving_test(ctx: *mut __sk_buff) -> c_long {
         if REDIRECT_TRACK
             .insert(
                 &scratch.redirect_key,
-                &FlowMapValue::new(scratch.redirect),
+                FlowMapValue::new(scratch.redirect),
                 BPF_NOEXIST as u64,
             )
             .is_err()

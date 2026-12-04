@@ -64,11 +64,13 @@ hyper-util = { version = "0.1", features = [
 ] }
 
 # eBPF / Aya
-aya = "0.16"
-aya-obj = "0.6"
-aya-log = "0.4"
-aya-ebpf = "0.3"
-aya-ebpf-bindings = "0.3"
+# 6.6 kernel floor: stay on aya 0.14 / aya-ebpf 0.2 with the in-tree
+# verifier-log patch.  The 0.16/0.3 stack is 6.12-only.
+aya = "0.14"
+aya-obj = "0.3"
+aya-log = "0.3"
+aya-ebpf = "0.2"
+aya-ebpf-bindings = "0.2"
 network-types = "0.2"
 
 # CLI
@@ -187,6 +189,10 @@ codegen-units = 1
 strip = true
 
 [patch.crates-io]
+# Vendored aya 0.14: enlarge the verifier log buffer on E2BIG so the full
+# exploration log of a large pre-6.12 classifier survives.  Required by the
+# 6.6 datapath; the 0.16 stack in rc.5 cannot be used on 6.6 kernels.
+aya = { path = "vendor/aya" }
 # honk rprx fork: preset X25519 keyshare + ClientHello fixup hooks (REALITY)
 boring-sys = { git = "https://github.com/Glassyiris/boring-sys", rev = "3beb573b65ecaa69b7eefe3c2fecd074b97facd2" }
 # honk fork (branch `honk-0.11` = upstream 0.11.x + patches, auto-merged): bound receive fragmentation, expose delivery and flow-control state,

@@ -5,10 +5,16 @@ use std::os::fd::{AsFd, BorrowedFd, RawFd};
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use aya::Btf;
+use aya::Ebpf;
+use aya::EbpfLoader;
 use aya::maps::{HashMap, IterableMap, Map, MapData};
-use aya::programs::{FEntry, FExit, fentry::FEntryLink, fexit::FExitLink};
-use aya::{Btf, Ebpf, EbpfLoader};
-use aya_obj::btf::BtfKind;
+use aya::programs::FEntry;
+use aya::programs::FExit;
+use aya::programs::KProbe;
+use aya::programs::fentry::FEntryLink;
+use aya::programs::fexit::FExitLink;
+use aya::programs::kprobe::KProbeLink;
 use honk_ebpf_common::receive_trace::{
     RECEIVE_TRACE_BATCH_SIZE, RECEIVE_TRACE_VALID, ReceiveTraceBatch, ReceiveTracePacket,
 };
@@ -48,9 +54,9 @@ pub(super) fn detect(data: &[u8]) -> Option<ReceiveTraceOffsets> {
 
 pub struct ReceiveTrace {
     map: HashMap<MapData, u64, ReceiveTraceBatch>,
-    ipv4: Option<(FEntryLink, FExitLink)>,
-    ipv6: Option<(FEntryLink, FExitLink)>,
-    _candidate: FExitLink,
+    ipv4: Option<FamilyHooks>,
+    ipv6: Option<FamilyHooks>,
+    _candidate: CandidateHook,
 }
 
 // Each registration owns its handle so concurrent listeners never serialize map updates.
@@ -59,94 +65,85 @@ fn handle(map: &MapData) -> io::Result<HashMap<MapData, u64, ReceiveTraceBatch>>
     HashMap::try_from(Map::HashMap(map)).map_err(io::Error::other)
 }
 
-/// fentry targets are kernel-internal symbols, not uapi: a newer kernel may
-/// rename or inline them. Resolve every target against the running BTF before
-/// loading any program, and let an operator point at renamed symbols with a
-/// comma-separated list in the environment instead of rebuilding honk.
-const CANDIDATE_TARGETS: [&str; 1] = ["__skb_recv_udp"];
-const IPV4_TARGETS: [&str; 1] = ["udp_recvmsg"];
-const IPV6_TARGETS: [&str; 1] = ["udpv6_recvmsg"];
-const CANDIDATE_TARGET_ENV: &str = "HONK_UDP_CANDIDATE_FEXIT";
-const IPV4_TARGET_ENV: &str = "HONK_UDP_RECVMSG_V4";
-const IPV6_TARGET_ENV: &str = "HONK_UDP_RECVMSG_V6";
-
-/// Raised only before any program is loaded. The control plane may retry such
-/// a failure; once Aya has loaded a program it cannot be loaded again.
-#[derive(Debug)]
-pub(crate) struct TargetsUnavailable {
-    pub(crate) role: &'static str,
-    pub(crate) tried: String,
+/// A hook pair, held only for its drop: dropping a link detaches it.
+#[allow(dead_code, reason = "links are held for their drop")]
+enum FamilyHooks {
+    Tracing(FEntryLink, FExitLink),
+    Probe(KProbeLink, KProbeLink),
 }
 
-impl std::fmt::Display for TargetsUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "no {} fentry target in kernel BTF (tried: {}); set the matching HONK_UDP_* environment variable if this kernel renamed it",
-            self.role, self.tried
-        )
-    }
+/// The shared helper both recvmsg paths consume their candidate from.
+#[allow(dead_code, reason = "links are held for their drop")]
+enum CandidateHook {
+    Tracing(FExitLink),
+    Probe(KProbeLink),
 }
 
-impl std::error::Error for TargetsUnavailable {}
-
-fn candidate_names(env: &str, defaults: &[&str]) -> Vec<String> {
-    std::env::var(env)
-        .ok()
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|names| !names.is_empty())
-        .unwrap_or_else(|| defaults.iter().map(|name| (*name).to_owned()).collect())
+/// One recvmsg family, with both the tracing and the probe spelling of its hooks.
+///
+/// fentry/fexit costs almost nothing but needs a kernel built with the function
+/// tracer, which router images routinely drop; kprobes only need `CONFIG_KPROBES`
+/// plus the kprobe perf PMU. A kretprobe only sees the callee's return registers,
+/// so the probe programs stage the socket argument per task on entry and read it
+/// back on return; the pair must therefore be attached together.
+#[derive(Clone, Copy)]
+struct Family<'a> {
+    target: &'a str,
+    tracing_enter: &'a str,
+    tracing_exit: &'a str,
+    probe_enter: &'a str,
+    probe_exit: &'a str,
 }
 
-/// First candidate that exists as a `BTF_KIND_FUNC`; Aya's `load()` resolves
-/// the target with exactly this lookup, so a miss here is a guaranteed failure.
-fn resolve_target(btf: &Btf, role: &'static str, env: &str, defaults: &[&str]) -> Option<String> {
-    let names = candidate_names(env, defaults);
-    for name in &names {
-        if btf.id_by_type_name_kind(name, BtfKind::Func).is_ok() {
-            return Some(name.clone());
-        }
-    }
-    tracing::warn!(
-        role,
-        tried = %names.join(", "),
-        "UDP receive trace target absent from kernel BTF"
-    );
-    None
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    target: &'a str,
+    tracing: &'a str,
+    probe: &'a str,
 }
 
-struct Targets {
-    candidate: String,
-    ipv4: Option<String>,
-    ipv6: Option<String>,
+const IPV4: Family<'static> = Family {
+    target: "udp_recvmsg",
+    tracing_enter: "honk_udp_receive_enter",
+    tracing_exit: "honk_udp_receive_exit",
+    probe_enter: "honk_udp_receive_enter_probe",
+    probe_exit: "honk_udp_receive_exit_probe",
+};
+
+const IPV6: Family<'static> = Family {
+    target: "udpv6_recvmsg",
+    tracing_enter: "honk_udp6_receive_enter",
+    tracing_exit: "honk_udp6_receive_exit",
+    probe_enter: "honk_udp6_receive_enter_probe",
+    probe_exit: "honk_udp6_receive_exit_probe",
+};
+
+const CANDIDATE: Candidate<'static> = Candidate {
+    target: "__skb_recv_udp",
+    tracing: "honk_udp_receive_candidate",
+    probe: "honk_udp_receive_candidate_probe",
+};
+
+fn attach_fentry(
+    bpf: &mut Ebpf,
+    btf: &Btf,
+    name: &str,
+    target: &str,
+) -> anyhow::Result<FEntryLink> {
+    let program: &mut FEntry = bpf
+        .program_mut(name)
+        .ok_or_else(|| anyhow::anyhow!("missing receive program {name}"))?
+        .try_into()?;
+    program
+        .load(target, btf)
+        .with_context(|| format!("load {name} on {target}"))?;
+    let link = program
+        .attach()
+        .with_context(|| format!("attach {name} on {target}"))?;
+    Ok(program.take_link(link)?)
 }
 
-impl Targets {
-    fn resolve(btf: &Btf) -> anyhow::Result<Self> {
-        let tried = candidate_names(CANDIDATE_TARGET_ENV, &CANDIDATE_TARGETS).join(", ");
-        let candidate = resolve_target(btf, "candidate", CANDIDATE_TARGET_ENV, &CANDIDATE_TARGETS)
-            .ok_or_else(|| {
-                anyhow::Error::new(TargetsUnavailable {
-                    role: "candidate",
-                    tried,
-                })
-            })?;
-        Ok(Self {
-            candidate,
-            ipv4: resolve_target(btf, "ipv4", IPV4_TARGET_ENV, &IPV4_TARGETS),
-            ipv6: resolve_target(btf, "ipv6", IPV6_TARGET_ENV, &IPV6_TARGETS),
-        })
-    }
-}
-
-fn attach_exit(bpf: &mut Ebpf, btf: &Btf, name: &str, target: &str) -> anyhow::Result<FExitLink> {
+fn attach_fexit(bpf: &mut Ebpf, btf: &Btf, name: &str, target: &str) -> anyhow::Result<FExitLink> {
     let program: &mut FExit = bpf
         .program_mut(name)
         .ok_or_else(|| anyhow::anyhow!("missing receive program {name}"))?
@@ -160,83 +157,133 @@ fn attach_exit(bpf: &mut Ebpf, btf: &Btf, name: &str, target: &str) -> anyhow::R
     Ok(program.take_link(link)?)
 }
 
+fn attach_probe(bpf: &mut Ebpf, name: &str, target: &str) -> anyhow::Result<KProbeLink> {
+    let program: &mut KProbe = bpf
+        .program_mut(name)
+        .ok_or_else(|| anyhow::anyhow!("missing receive program {name}"))?
+        .try_into()?;
+    program.load().with_context(|| format!("load {name}"))?;
+    let link = program
+        .attach(target, 0)
+        .with_context(|| format!("attach {name} on {target}"))?;
+    Ok(program.take_link(link)?)
+}
+
+fn attach_tracing_family(
+    bpf: &mut Ebpf,
+    btf: &Btf,
+    family: &Family<'_>,
+) -> anyhow::Result<(FEntryLink, FExitLink)> {
+    let entry = attach_fentry(bpf, btf, family.tracing_enter, family.target)?;
+    // A failed exit must detach the entry too; an incomplete pair cannot produce evidence.
+    let exit = attach_fexit(bpf, btf, family.tracing_exit, family.target)?;
+    Ok((entry, exit))
+}
+
+fn attach_probe_family(
+    bpf: &mut Ebpf,
+    family: &Family<'_>,
+) -> anyhow::Result<(KProbeLink, KProbeLink)> {
+    let entry = attach_probe(bpf, family.probe_enter, family.target)?;
+    // A failed exit must detach the entry too; an incomplete pair cannot produce evidence.
+    let exit = attach_probe(bpf, family.probe_exit, family.target)?;
+    Ok((entry, exit))
+}
+
 fn attach_family(
     bpf: &mut Ebpf,
     btf: &Btf,
-    enter: &str,
-    exit: &str,
-    target: &str,
-) -> anyhow::Result<(FEntryLink, FExitLink)> {
-    let program: &mut FEntry = bpf
-        .program_mut(enter)
-        .ok_or_else(|| anyhow::anyhow!("missing receive program {enter}"))?
-        .try_into()?;
-    program
-        .load(target, btf)
-        .with_context(|| format!("load {enter} on {target}"))?;
-    let link = program
-        .attach()
-        .with_context(|| format!("attach {enter} on {target}"))?;
-    let entry = program.take_link(link)?;
-    // A failed exit must detach the entry too; an incomplete pair cannot produce evidence.
-    let exit = attach_exit(bpf, btf, exit, target)?;
-    Ok((entry, exit))
+    family: &Family<'_>,
+    probes_only: bool,
+) -> anyhow::Result<FamilyHooks> {
+    let tracing = if probes_only {
+        anyhow::anyhow!("the candidate hook fell back to probes")
+    } else {
+        match attach_tracing_family(bpf, btf, family) {
+            Ok((entry, exit)) => return Ok(FamilyHooks::Tracing(entry, exit)),
+            Err(error) => error,
+        }
+    };
+    if !probes_only {
+        tracing::debug!(
+            symbol = family.target,
+            error = %format_args!("{tracing:#}"),
+            "UDP receive trace fentry/fexit unavailable; falling back to probes"
+        );
+    }
+    attach_probe_family(bpf, family)
+        .map(|(entry, exit)| FamilyHooks::Probe(entry, exit))
+        .map_err(|probe| {
+            probe.context(format!(
+                "hooks on {}: probes unavailable ({tracing:#})",
+                family.target
+            ))
+        })
+}
+
+fn attach_candidate(
+    bpf: &mut Ebpf,
+    btf: &Btf,
+    candidate: &Candidate<'_>,
+) -> anyhow::Result<CandidateHook> {
+    let tracing = match attach_fexit(bpf, btf, candidate.tracing, candidate.target) {
+        Ok(link) => return Ok(CandidateHook::Tracing(link)),
+        Err(error) => error,
+    };
+    tracing::debug!(
+        symbol = candidate.target,
+        error = %format_args!("{tracing:#}"),
+        "UDP candidate fexit unavailable; falling back to a kretprobe"
+    );
+    attach_probe(bpf, candidate.probe, candidate.target)
+        .map(CandidateHook::Probe)
+        .map_err(|probe| {
+            probe.context(format!(
+                "candidate on {}: kretprobe unavailable after fexit ({tracing:#})",
+                candidate.target
+            ))
+        })
 }
 
 impl ReceiveTrace {
     #[cfg(test)]
-    fn load_unattached_for_test() -> anyhow::Result<(Ebpf, Vec<u8>, Btf)> {
+    fn load_unattached_for_test() -> anyhow::Result<(Ebpf, Btf)> {
         let (data, kernel_btf) = super::btf::load_kernel()?;
         let offsets = detect(&data)
             .ok_or_else(|| anyhow::anyhow!("receive trace BTF offsets unavailable"))?;
         let mut loader = EbpfLoader::new();
-        loader.btf(&kernel_btf);
+        loader.btf(Some(&kernel_btf));
         offsets.configure(&mut loader);
         let bpf = loader.load(crate::DEFAULT_BPF_OBJECT)?;
         drop(loader);
-        Ok((bpf, data, kernel_btf))
+        Ok((bpf, kernel_btf))
     }
 
     #[cfg(test)]
     pub(crate) fn load_for_test() -> anyhow::Result<(Ebpf, Arc<Self>)> {
-        let (mut bpf, _, kernel_btf) = Self::load_unattached_for_test()?;
+        let (mut bpf, kernel_btf) = Self::load_unattached_for_test()?;
         let trace = Self::attach(&mut bpf, &kernel_btf)?;
         Ok((bpf, trace))
     }
 
     pub(super) fn attach(bpf: &mut Ebpf, btf: &Btf) -> anyhow::Result<Arc<Self>> {
-        // Resolve all three fentry targets before loading anything. A renamed
-        // symbol on a newer kernel must not surface as an opaque verifier
-        // error, and a partially loaded Aya program cannot be loaded again.
-        let targets = Targets::resolve(btf)?;
-        tracing::info!(
-            candidate = %targets.candidate,
-            ipv4 = ?targets.ipv4,
-            ipv6 = ?targets.ipv6,
-            "UDP receive trace fentry targets resolved from kernel BTF"
-        );
-        // Both recvmsg paths consume the candidate from this shared helper.
-        let candidate = attach_exit(bpf, btf, "honk_udp_receive_candidate", &targets.candidate)?;
-        let ipv4 = match &targets.ipv4 {
-            Some(target) => attach_family(
-                bpf,
-                btf,
-                "honk_udp_receive_enter",
-                "honk_udp_receive_exit",
-                target,
-            ),
-            None => Err(anyhow::anyhow!("no IPv4 UDP recvmsg target in kernel BTF")),
-        };
-        let ipv6 = match &targets.ipv6 {
-            Some(target) => attach_family(
-                bpf,
-                btf,
-                "honk_udp6_receive_enter",
-                "honk_udp6_receive_exit",
-                target,
-            ),
-            None => Err(anyhow::anyhow!("no IPv6 UDP recvmsg target in kernel BTF")),
-        };
+        Self::attach_with(bpf, btf, &IPV4, &IPV6, &CANDIDATE)
+    }
+
+    fn attach_with(
+        bpf: &mut Ebpf,
+        btf: &Btf,
+        ipv4: &Family<'_>,
+        ipv6: &Family<'_>,
+        candidate: &Candidate<'_>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let candidate = attach_candidate(bpf, btf, candidate)?;
+        // The candidate hook decides the flavour: only the probe spelling stages the
+        // socket argument, so a tracing family next to a probe candidate would leave
+        // every candidate invalid. Keep the whole trace on one mechanism.
+        let probes_only = matches!(candidate, CandidateHook::Probe(_));
+        let ipv4 = attach_family(bpf, btf, ipv4, probes_only);
+        let ipv6 = attach_family(bpf, btf, ipv6, probes_only);
         if let (Err(ipv4), Err(ipv6)) = (&ipv4, &ipv6) {
             anyhow::bail!("UDP receive hooks unavailable: IPv4: {ipv4:#}; IPv6: {ipv6:#}");
         }
@@ -290,7 +337,7 @@ impl ReceiveTrace {
             return Err(io::Error::other("invalid owned UDP socket cookie"));
         }
         let mut map = handle(self.map.map())?;
-        map.insert(&cookie, &ReceiveTraceBatch::default(), 1)
+        map.insert(cookie, ReceiveTraceBatch::default(), 1)
             .map_err(io::Error::other)?;
         Ok(ReceiveRegistration {
             _trace: self.clone(),
@@ -328,8 +375,8 @@ impl ReceiveRegistration {
         self.armed = self
             .map
             .insert(
-                &self.cookie,
-                &ReceiveTraceBatch {
+                self.cookie,
+                ReceiveTraceBatch {
                     epoch,
                     active: 1,
                     ..Default::default()
@@ -384,85 +431,68 @@ mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
 
-    fn without_target(mut data: Vec<u8>, target: &str) -> anyhow::Result<Btf> {
-        let name = format!("\0{target}\0");
-        let offset = data
-            .windows(name.len())
-            .position(|window| window == name.as_bytes())
-            .ok_or_else(|| anyhow::anyhow!("test requires {target} in kernel BTF"))?;
-        // Keep type IDs/signatures intact; only Aya's lookup of this target must fail.
-        data[offset + 1] = b'x';
-        Ok(Btf::parse(&data, Default::default())?)
-    }
+    /// A symbol that no kernel provides: attaching to it must fail the same way
+    /// a kernel without the hook fails.
+    const MISSING: &str = "honk_receive_trace_missing_function";
 
     #[test]
-    #[ignore = "requires Linux 6.12+ and root; run in the eBPF VM"]
+    #[ignore = "requires Linux, BTF and root; run in the eBPF VM"]
     fn receive_trace_family_failure_is_isolated() -> anyhow::Result<()> {
-        for (target, enter, exit, unavailable, available) in [
-            (
-                "udp_recvmsg",
-                "honk_udp_receive_enter",
-                "honk_udp_receive_exit",
-                "127.0.0.1:0",
-                "[::1]:0",
-            ),
-            (
-                "udpv6_recvmsg",
-                "honk_udp6_receive_enter",
-                "honk_udp6_receive_exit",
-                "[::1]:0",
-                "127.0.0.1:0",
-            ),
+        for (broken, unavailable, available) in [
+            (IPV4.target, "127.0.0.1:0", "[::1]:0"),
+            (IPV6.target, "[::1]:0", "127.0.0.1:0"),
         ] {
-            for fail_exit in [false, true] {
-                let (mut bpf, data, kernel_btf) = ReceiveTrace::load_unattached_for_test()?;
-                let missing_btf;
-                let attach_btf = if fail_exit {
-                    // Force the second hook to fail after the family's entry has attached.
-                    let program: &mut FExit = bpf.program_mut(exit).unwrap().try_into()?;
-                    program.load(target, &kernel_btf)?;
-                    &kernel_btf
-                } else {
-                    missing_btf = without_target(data, target)?;
-                    &missing_btf
-                };
-                let trace = ReceiveTrace::attach(&mut bpf, attach_btf)
-                    .expect("one family must survive a sibling hook failure");
-                if fail_exit {
-                    let failed_entry_id = bpf.program(enter).unwrap().info()?.id();
-                    for link in aya::programs::loaded_links() {
-                        assert_ne!(
-                            link?.program_id(),
-                            failed_entry_id,
-                            "failed family's entry remained attached"
-                        );
-                    }
-                }
-                let untraced = std::net::UdpSocket::bind(unavailable)?;
-                assert!(trace.register(untraced.as_raw_fd()).is_err());
+            let (mut bpf, kernel_btf) = ReceiveTrace::load_unattached_for_test()?;
+            let (ipv4, ipv6) = if broken == IPV4.target {
+                (
+                    Family {
+                        target: MISSING,
+                        ..IPV4
+                    },
+                    IPV6,
+                )
+            } else {
+                (
+                    IPV4,
+                    Family {
+                        target: MISSING,
+                        ..IPV6
+                    },
+                )
+            };
+            let trace = ReceiveTrace::attach_with(&mut bpf, &kernel_btf, &ipv4, &ipv6, &CANDIDATE)
+                .expect("one family must survive a sibling hook failure");
 
-                let receiver = std::net::UdpSocket::bind(available)?;
-                receiver.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
-                let sender = std::net::UdpSocket::bind(available)?;
-                let mut registration = trace.register(receiver.as_raw_fd())?;
-                sender.send_to(b"live", receiver.local_addr()?)?;
-                assert!(registration.begin(receiver.as_raw_fd()));
-                let mut buffer = [0u8; 8];
-                let length = receiver.recv(&mut buffer)?;
-                assert_eq!(&buffer[..length], b"live");
-                let packets = registration.finish(1).expect("surviving family is traced");
-                assert_eq!(packets[0].valid, RECEIVE_TRACE_VALID);
-                assert_eq!(packets[0].length, length as u32);
-            }
+            let untraced = std::net::UdpSocket::bind(unavailable)?;
+            assert!(trace.register(untraced.as_raw_fd()).is_err());
+
+            let receiver = std::net::UdpSocket::bind(available)?;
+            receiver.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+            let sender = std::net::UdpSocket::bind(available)?;
+            let mut registration = trace.register(receiver.as_raw_fd())?;
+            sender.send_to(b"live", receiver.local_addr()?)?;
+            assert!(registration.begin(receiver.as_raw_fd()));
+            let mut buffer = [0u8; 8];
+            let length = receiver.recv(&mut buffer)?;
+            assert_eq!(&buffer[..length], b"live");
+            let packets = registration.finish(1).expect("surviving family is traced");
+            assert_eq!(packets[0].valid, RECEIVE_TRACE_VALID);
+            assert_eq!(packets[0].length, length as u32);
         }
-        let (mut bpf, data, _) = ReceiveTrace::load_unattached_for_test()?;
-        let missing_btf = without_target(data, "__skb_recv_udp")?;
-        assert!(ReceiveTrace::attach(&mut bpf, &missing_btf).is_err());
+
+        // Without the shared candidate helper no family can produce evidence.
+        let (mut bpf, kernel_btf) = ReceiveTrace::load_unattached_for_test()?;
+        let candidate = Candidate {
+            target: MISSING,
+            ..CANDIDATE
+        };
+        let result = ReceiveTrace::attach_with(&mut bpf, &kernel_btf, &IPV4, &IPV6, &candidate);
+        assert!(result.is_err());
         Ok(())
     }
 
     #[test]
-    #[ignore = "requires Linux 6.12+ and root; run in the eBPF VM"]
+    #[ignore = "requires Linux, BTF and root; run in the eBPF VM"]
     fn receive_trace_registration_loss_and_successful_zero_byte() -> anyhow::Result<()> {
         let (bpf, trace) = ReceiveTrace::load_for_test()?;
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0")?;
@@ -529,7 +559,7 @@ mod tests {
                 3 => batch.depth = 1,
                 _ => batch.lost = 1,
             }
-            registration.map.insert(&cookie, &batch, 2)?;
+            registration.map.insert(cookie, batch, 2)?;
             let result = registration.finish(3);
             if loss == 0 {
                 let packets = result.expect("located candidate hole retains other slots");
@@ -553,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Linux 6.12+ and root; run in the eBPF VM"]
+    #[ignore = "requires Linux, BTF and root; run in the eBPF VM"]
     fn receive_trace_stays_armed_between_receives() -> anyhow::Result<()> {
         let (_bpf, trace) = ReceiveTrace::load_for_test()?;
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0")?;
@@ -566,7 +596,7 @@ mod tests {
         assert!(registration.begin(receiver.as_raw_fd()));
         let mut marked = trace.map.get(&cookie, 0)?;
         marked.packets[RECEIVE_TRACE_BATCH_SIZE - 1].priority = 99;
-        registration.map.insert(&cookie, &marked, 2)?;
+        registration.map.insert(cookie, marked, 2)?;
         // Would-block receives skip `finish`; neither they nor `begin` may touch the map.
         for _ in 0..2 {
             assert!(registration.begin(receiver.as_raw_fd()));
@@ -608,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Linux 6.12+ and root; run in the eBPF VM"]
+    #[ignore = "requires Linux, BTF and root; run in the eBPF VM"]
     fn receive_trace_ignores_other_processes() -> anyhow::Result<()> {
         let (_bpf, trace) = ReceiveTrace::load_for_test()?;
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0")?;

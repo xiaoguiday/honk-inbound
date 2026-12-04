@@ -42,6 +42,10 @@ const TC_PROGRAMS: &[&str] = &[
     "wan_egress_l3",
 ];
 
+/// WAN egress jump-table targets, in slot order: 0 = TCP, 1 = UDP. Never
+/// attached to a link; the classifier reaches them with `bpf_tail_call`.
+const WAN_TAIL_PROGRAMS: [&str; 2] = ["wan_egress_tcp_tail", "wan_egress_udp_tail"];
+
 struct Fixture {
     bpf: Ebpf,
     _pin: tempfile::TempDir,
@@ -126,6 +130,34 @@ impl Fixture {
                 .unwrap_or_else(|error| panic!("load TC program {name}: {error}"));
         }
         set_array(&mut bpf, "DATAPATH_STATE_MAP", 0, 1u32).expect("open datapath admission");
+        // Load and install the WAN egress jump-table targets, mirroring the
+        // production loader: an empty slot would make every WAN egress case
+        // fall through as UNSPEC instead of exercising the handler.
+        let mut wan_tails = Vec::new();
+        for (index, name) in WAN_TAIL_PROGRAMS.iter().enumerate() {
+            let program: &mut SchedClassifier = bpf
+                .program_mut(name)
+                .unwrap_or_else(|| panic!("missing TC program {name}"))
+                .try_into()
+                .unwrap_or_else(|error| panic!("{name} is not SCHED_CLS: {error}"));
+            program
+                .load()
+                .unwrap_or_else(|error| panic!("load TC program {name}: {error}"));
+            let fd = program
+                .fd()
+                .expect("loaded program fd")
+                .try_clone()
+                .expect("duplicate program fd");
+            wan_tails.push((index as u32, fd));
+        }
+        {
+            let map = bpf.map_mut("WAN_EGRESS_TAIL").expect("jump table present");
+            let mut table =
+                aya::maps::ProgramArray::try_from(map).expect("jump table map type/layout");
+            for (index, fd) in wan_tails {
+                table.set(index, &fd, 0).expect("install tail-call target");
+            }
+        }
         Self { bpf, _pin: pin }
     }
 
@@ -183,31 +215,22 @@ fn skb_context(input: SkbInput) -> __sk_buff {
 fn set_array<V: Pod>(bpf: &mut Ebpf, name: &str, index: u32, value: V) -> Result<(), MapError> {
     let map = bpf.map_mut(name).expect("array map present");
     let mut array = Array::<_, V>::try_from(map).expect("array map type/layout");
-    array.set(index, &value, 0)
+    array.set(index, value, 0)
 }
 
-fn put_hash<K: Pod, V: Pod>(bpf: &mut Ebpf, name: &str, key: K, value: V) -> Result<(), MapError>
-where
-    FlowMapValue<V>: Pod,
-{
+fn put_hash<K: Pod, V: Pod>(bpf: &mut Ebpf, name: &str, key: K, value: V) -> Result<(), MapError> {
     let map = bpf.map_mut(name).expect("hash map present");
     let mut hash = HashMap::<_, K, FlowMapValue<V>>::try_from(map).expect("flow map type/layout");
-    hash.insert(&key, &FlowMapValue::new(value), 4)
+    hash.insert(key, FlowMapValue::new(value), 4)
 }
 
-fn hash_count<K: Pod, V: Pod>(bpf: &Ebpf, name: &str) -> usize
-where
-    FlowMapValue<V>: Pod,
-{
+fn hash_count<K: Pod, V: Pod>(bpf: &Ebpf, name: &str) -> usize {
     let map = bpf.map(name).expect("hash map present");
     let hash = HashMap::<_, K, FlowMapValue<V>>::try_from(map).expect("flow map type/layout");
     hash.keys().map(Result::unwrap).count()
 }
 
-fn get_hash<K: Pod, V: Pod>(bpf: &Ebpf, name: &str, key: K) -> Option<V>
-where
-    FlowMapValue<V>: Pod,
-{
+fn get_hash<K: Pod, V: Pod>(bpf: &Ebpf, name: &str, key: K) -> Option<V> {
     let map = bpf.map(name).expect("hash map present");
     let hash = HashMap::<_, K, FlowMapValue<V>>::try_from(map).expect("flow map type/layout");
     match hash.get(&key, 4) {
@@ -935,7 +958,7 @@ fn ndp_redirect_l3_on_real_tun() {
         let mut incoming = tun("honk-in", "fd43::1/64");
         std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").unwrap();
         let mut fixture = Fixture::load();
-        aya::programs::tc::qdisc_add_clsact(c"honk-out").unwrap();
+        aya::programs::tc::qdisc_add_clsact("honk-out").unwrap();
         let program: &mut SchedClassifier = fixture
             .bpf
             .program_mut("lan_egress_l3")
@@ -943,7 +966,7 @@ fn ndp_redirect_l3_on_real_tun() {
             .try_into()
             .unwrap();
         let link = program
-            .attach(c"honk-out", aya::programs::TcAttachType::Egress)
+            .attach("honk-out", aya::programs::TcAttachType::Egress)
             .unwrap();
         let socket = socket2::Socket::new(
             socket2::Domain::IPV6,
@@ -1003,7 +1026,7 @@ fn ndp_redirect_l3_on_real_tun() {
             .try_into()
             .unwrap();
         let link = program
-            .attach(c"honk-out", aya::programs::TcAttachType::Egress)
+            .attach("honk-out", aya::programs::TcAttachType::Egress)
             .unwrap();
         message[0] = 137;
         match socket.send_to(&message, &SocketAddr::new(destination.into(), 0).into()) {

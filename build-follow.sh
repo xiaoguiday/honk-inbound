@@ -1,7 +1,8 @@
 #!/bin/bash
-# Portable build for the 6.12 / 455 follow branch.
-# Proven on 128 as build-455.sh; SRC/DOONA made relocatable here.
-# Override HONK_DOONA_DIR, CARGO_HOME, RUSTUP_HOME as needed.
+# Portable build for the 6.6 follow branch.
+# Proven on 128 as build-replicate.sh; SRC/DOONA made relocatable here.
+# The 6.6 tree carries .cargo/config.toml (musl link-self-contained=no)
+# and a vendored aya patch, both of which are part of this branch.
 set -e
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -15,7 +16,6 @@ DOONA="${HONK_DOONA_DIR:-$SRC/../ui/doona}"
 
 echo "[$(date)] === STEP 1: eBPF object ($CHANNEL) ==="
 cd "$SRC/crates/honk-ebpf"
-# honk-core/build.rs looks here; keep the object inside the ebpf crate.
 CARGO_TARGET_DIR="$SRC/crates/honk-ebpf/target" \
   cargo +$CHANNEL build --release -Zbuild-std=core --target bpfel-unknown-none
 OBJ="$SRC/crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf"
@@ -31,7 +31,6 @@ ZIGCC_TARGET=x86_64-linux-musl \
 CC_x86_64_unknown_linux_musl="$SRC/ci/zigcc" \
 CXX_x86_64_unknown_linux_musl="$SRC/ci/zigcxx" \
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$SRC/ci/zigcc" \
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=no" \
 BINDGEN_EXTRA_CLANG_ARGS="$($SRC/ci/zig-bindgen-env x86_64-linux-musl)" \
 HONK_DOONA_DIR="$DOONA" \
 cargo build --release -p honk-core --features "ebpf,native-ui" --target x86_64-unknown-linux-musl

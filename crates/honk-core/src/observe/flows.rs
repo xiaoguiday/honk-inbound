@@ -307,7 +307,9 @@ impl FlowStore {
 
     /// Batch lookup for the connection list. A P2P fan-out can produce
     /// hundreds of rows; looking each one up separately would run a full
-    /// prune once per row. One lock and one prune serve the whole page.
+    /// prune — and possibly emit eviction gaps — once per row. One lock and
+    /// one prune serve the whole page instead.
+    #[cfg(feature = "native-api")]
     pub(crate) fn connection_evidence_map(
         &self,
         ids: &std::collections::HashSet<String>,

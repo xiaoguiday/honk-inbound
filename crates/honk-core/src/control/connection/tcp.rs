@@ -715,13 +715,16 @@ impl ControlPlaneHandle {
                                 start_time: std::time::Instant::now(),
                                 // `target_domain` is the dial target and is
                                 // always None for direct/block (they dial by
-                                // IP). Keep the *observed* domain instead: it
-                                // was already verified and used to match the
-                                // routing rule, so direct rows get a domain too.
+                                // IP). Keep the *observed* domain instead:
+                                // it was already verified and used to match
+                                // the routing rule, so it belongs in the
+                                // connection record even for direct traffic.
                                 domain: domain.clone(),
                                 network: "tcp".to_string(),
                                 process: handoff.as_ref().and_then(|ho| ho.process_name()),
                                 process_path: None,
+                                activity: None,
+                                domain_source: super::observation::tcp_domain_source(&sniff_result),
                             }
                         },
                         ConnectionOwner {

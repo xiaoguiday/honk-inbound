@@ -407,10 +407,8 @@ pub enum PnameSupport {
     Full,
     /// Kernel argv capture is unavailable; rules see the thread name.
     ThreadName,
-    /// Reserved for a backend whose socket-identity hooks are absent. The real
-    /// eBPF backend treats a missing or partial cgroup attachment as a fatal
-    /// startup error, so it never publishes this variant. `pname()` would
-    /// never match and `!pname()` would always match if a backend ever did.
+    /// The cgroup hooks are not attached; `pname()` never matches and
+    /// `!pname()` always does.
     Unavailable,
 }
 
@@ -431,7 +429,7 @@ pub(crate) fn record_pname_routing(
         }),
         PnameSupport::Unavailable => Some(Issue {
             code: "pname_routing_disabled",
-            message: "socket identity hooks are unavailable; pname() conditions see no process name, so positive ones never match and negated ones always match. The real eBPF backend fails startup before reaching this state.",
+            message: "cgroup v2 is unavailable; pname() conditions see no process name, so positive ones never match and negated ones always match.",
             reason: "cgroup_unavailable",
         }),
     };
